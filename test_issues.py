@@ -218,6 +218,7 @@ class IssueTests(unittest.IsolatedAsyncioTestCase):
             'API_ID': '1',
             'API_HASH': 'dummy',
             'BOT_TOKEN': '123:dummy',
+            'WORKER_BOT_TOKENS': '',
             'ADMINS': '123',
             'CHANNEL_ID': str(CHANNEL),
             'DATA_DIR': str(self.path),

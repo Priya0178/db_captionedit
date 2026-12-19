@@ -4,7 +4,7 @@ import json
 import logging
 import sqlite3
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -41,6 +41,7 @@ class Job:
     retry_fixed: int = 0
     retry_after: int = 0
     retry_mid: int | None = None
+    bots: dict = field(default_factory=dict)
 
     @property
     def issue_count(self):
@@ -108,6 +109,10 @@ class Store:
                 job INTEGER, mid INTEGER, uid TEXT, target TEXT, error TEXT,
                 PRIMARY KEY(job, mid));
             CREATE INDEX IF NOT EXISTS pending ON queue(job, mid) WHERE error IS NULL;
+            CREATE TABLE IF NOT EXISTS retry_work (
+                job INTEGER, mid INTEGER, PRIMARY KEY(job, mid));
+            CREATE TABLE IF NOT EXISTS bot_waits (
+                bot INTEGER PRIMARY KEY, deadline REAL);
             CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, details TEXT);
             CREATE TABLE IF NOT EXISTS issues (
                 job INTEGER, mid INTEGER, reason TEXT, kind TEXT, uid TEXT, PRIMARY KEY(job, mid));
@@ -144,6 +149,14 @@ class Store:
             (self.channel, number, number),
         ).fetchone()
         return Job(**json.loads(row[0])) if row else None
+
+    def wait_for_bot(self, bot_id):
+        row = self.db.execute('SELECT deadline FROM bot_waits WHERE bot=?', (bot_id,)).fetchone()
+        return row[0] if row else 0
+
+    def save_wait(self, bot_id, deadline):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO bot_waits VALUES (?,?)', (bot_id, deadline))
 
     def latest_created(self):
         # Retrying an older task must not change the default issue list.
@@ -195,6 +208,8 @@ class Store:
             self.save(job)
 
     def retry(self, job, mid=None):
+        if job.retry_total > job.retry_done:
+            raise ValueError(f'Continue the paused retry with /resume {job.id} first.')
         if job.scanning or job.pending:
             raise ValueError(f'Finish the original task with /resume {job.id} before retrying issues.')
         count = self.db.execute(
@@ -203,38 +218,57 @@ class Store:
         ).fetchone()[0]
         if not count:
             raise ValueError(f'No matching open issue in Task #{job.id}. Check /issues {job.id}.')
-        job.retry_total, job.retry_mid = count, mid
-        job.retry_done = job.retry_fixed = job.retry_after = 0
-        job.state, job.error = 'running', ''
-        self.save(job)
+        with self.db:
+            job.retry_total, job.retry_mid = count, mid
+            job.retry_done = job.retry_fixed = job.retry_after = 0
+            job.state, job.error = 'running', ''
+            job.bots = {}
+            self._select_retry(job)
+            self.save(job)
 
-    def batch(self, job, limit):
+    def _select_retry(self, job):
+        # A single last-ID cursor cannot identify gaps when bots finish out of order.
+        self.db.execute('DELETE FROM retry_work WHERE job=?', (job.id,))
+        self.db.execute(
+            """
+            INSERT INTO retry_work(job, mid)
+            SELECT job, mid FROM issues
+            WHERE job=? AND mid>? AND (? IS NULL OR mid=?)
+            """,
+            (job.id, job.retry_after, job.retry_mid, job.retry_mid),
+        )
+
+    def batch(self, job, limit, after=0):
         if job.retry_total:
-            # Failed rows stay in the list. A persistent cursor visits each selection only once.
             return self.db.execute(
                 """
-                SELECT mid, uid, NULL FROM issues
-                WHERE job=? AND mid>? AND (? IS NULL OR mid=?)
-                ORDER BY mid LIMIT ?
+                SELECT r.mid, i.uid, NULL FROM retry_work r
+                JOIN issues i ON i.job=r.job AND i.mid=r.mid
+                WHERE r.job=? AND r.mid>? ORDER BY r.mid LIMIT ?
                 """,
-                (job.id, job.retry_after, job.retry_mid, job.retry_mid, limit),
+                (job.id, after, limit),
             ).fetchall()
         return self.db.execute(
             """
             SELECT mid, uid, target FROM queue
-            WHERE job=? AND error IS NULL ORDER BY mid LIMIT ?
-        """,
-            (job.id, limit),
+            WHERE job=? AND mid>? AND error IS NULL ORDER BY mid LIMIT ?
+            """,
+            (job.id, after, limit),
         ).fetchall()
 
     def resume(self, job):
         with self.db:
+            if job.retry_total > job.retry_done and not self.batch(job, 1):
+                # Upgrade an interrupted single-bot retry saved before retry_work existed.
+                self._select_retry(job)
             if job.retry_total and job.retry_done == job.retry_total:
                 job.retry_total = job.retry_done = job.retry_fixed = job.retry_after = 0
                 job.retry_mid = None
+                job.bots = {}
             if not job.retry_total and not job.scanning and not job.pending and job.failed:
                 self.db.execute('UPDATE queue SET error=NULL WHERE job=?', (job.id,))
                 job.failed = 0
+                job.bots = {}
             job.state, job.error = 'running', ''
             self.save(job)
 
@@ -259,6 +293,7 @@ class Store:
         ).fetchone()
         job.retry_done += 1
         job.retry_after = mid
+        self.db.execute('DELETE FROM retry_work WHERE job=? AND mid=?', (job.id, mid))
         if outcome in ('failed', 'skipped'):
             self.db.execute('UPDATE issues SET reason=? WHERE job=? AND mid=?', (error, job.id, mid))
             return False
@@ -401,6 +436,17 @@ def display(job, speed=0):
         lines.append(
             f'⚡ {speed:.2f} {"IDs" if scan else "files"}/s  ·  ETA {seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}'
         )
+    if job.bots:
+        lines.append('🤖 Bots · checked · edited · files/s · FloodWait')
+        for stats in job.bots.values():
+            wait = max(0, int(stats['until'] - time.time()))
+            note = f' · {stats["error"]}' if stats['error'] else ''
+            if wait:
+                note += f' · ⏳ {wait}s'
+            lines.append(
+                f'{stats["label"]} · {stats["checked"]:,} · {stats["edited"]:,} · '
+                f'{stats["speed"]:.2f} · {stats["floods"]}{note}'
+            )
     lines.append(f'🔗 Start  {job.link(job.first)}')
     if scan and done:
         lines.append(f'🔎 Scanned to  {job.link(job.first + done - 1)}')

@@ -4,22 +4,35 @@ Edit captions for existing videos and video documents in one Telegram channel. O
 
 ## Update an existing VPS
 
-Use the same checkout, Compose project name and volume as before. If a job is running, use /stop and wait for /status to show Paused. Existing job checkpoints and original backups are preserved.
+Keep the same project directory, Compose project name and data volume. If a task is running, send `/stop` to the main bot and wait for `/status` to show Paused. Note the task number.
 
 1. Run `git pull --ff-only`.
-2. The caption update needs no .env changes. The optional speed settings below are useful for older deployments with EDIT_DELAY=1.
-3. Run `docker compose up -d --build`. Check startup with `docker compose logs --tail=50 bot`.
-4. Test a short range before a large job. The existing backups table and Docker volume are reused.
+2. Edit the existing private `.env` on the VPS. Keep `BOT_TOKEN` unchanged. To run five bots, add the other four tokens to `WORKER_BOT_TOKENS` as shown below. Replace the placeholders. Leave the setting empty to keep single-bot mode.
+3. Run `docker compose up -d --build`. A restart alone does not rebuild the image. Check startup with `docker compose logs --tail=50 bot`.
+4. In the main bot's private chat, send `/bots`. Use `/bots 123` with an actual video message ID to check all five sessions against the same post without editing it. Expect `5/5 ready` and `5/5 matched`.
+5. Use `/preview 1 20` on a suitable range. Send `/resume 5` to continue a paused task numbered 5. For a new job, try `/apply` on a small range first. This changes real channel captions.
 
 ```dotenv
+WORKER_BOT_TOKENS=TOKEN_2,TOKEN_3,TOKEN_4,TOKEN_5
 EDIT_DELAY=0.4
-PROBE_WORKERS=4
+PROBE_WORKERS=2
+MAX_CHUNKS=4
 PROGRESS_INTERVAL=8
 ```
 
 ## First installation
 
-Copy .env.example to .env. Set API_ID, API_HASH, BOT_TOKEN, the full numeric CHANNEL_ID beginning with -100 and one or more space-separated numeric user IDs in ADMINS. Keep the file private. Add the bot as a channel admin with permission to edit messages. Use one running bot instance per data volume. Start with `docker compose up -d --build` and send /start in the bot's private chat.
+Copy `.env.example` to `.env`. Set `API_ID`, `API_HASH`, `BOT_TOKEN`, the full numeric `CHANNEL_ID` beginning with -100 and one or more space-separated numeric user IDs in `ADMINS`. The same API ID and hash are used for all sessions. Add each bot as an admin of that channel with **Edit Messages** enabled. Keep all tokens private. Start one container with `docker compose up -d --build` and send `/start` to the main bot.
+
+## One main bot and up to four workers
+
+The main bot takes admin commands, scans the inclusive ID range and participates in editing. The extra bots start automatically in the same process. They have separate Telegram sessions in `/data` and no command handlers. Use distinct bot IDs and a single running instance for this data volume. Duplicate bot IDs or malformed tokens fail configuration checks before the job starts.
+
+- The scanner records eligible message IDs in SQLite. Each available bot takes a different batch, reads its own Telegram file references, prepares captions, edits and verifies them. Batches finish in parallel, so a lower ID may finish after a higher one. The last processed link is informational. Resume uses the exact pending IDs, including on retries.
+- `/status` shows the combined progress and a line for Main and each worker. Checked and edited counts are for the current run or retry, including its resumes. The speed is measured since the latest editing phase started. Wait counts and remaining seconds are per bot. Scanning and previews use the main bot alone.
+- Each bot observes its Telegram FloodWait and saves the deadline on the VPS. Other healthy clients can continue their own work. Telegram limits and channel latency can affect all clients. Five bots do not guarantee five times the speed.
+- Workers that fail startup or lack permission are excluded. If a worker loses access during a batch, unfinished IDs stay queued for the available bots. A failed main scan or a lack of usable editors pauses the job. Use `/bots` when idle to recheck permissions after fixing them or after a startup wait expires. For sign-in failures, check the tokens, recreate the container and check `/bots` again.
+- The main session must match `BOT_TOKEN`. Worker session names use the bot's numeric ID so reordering the token list cannot swap accounts. Keep the volume private and reuse it when rebuilding.
 
 ## Caption layout
 
@@ -49,6 +62,8 @@ The quality label uses the video height, including cached heights. It does not r
 
 | Bot command | What happens |
 | --- | --- |
+| /bots | Show configured sessions, permissions and current waits. Recheck permissions when idle. |
+| /bots 123 | While idle, compare video 123 across the sessions. No media streaming or edits. |
 | /preview 1 20 | Show up to three proposed captions. Stops after three samples. No channel edits or changes to the saved job. |
 | /apply 1 20 | Scan message IDs 1 through 20, then replace eligible captions. |
 | /status | Show the current or most recently updated job, even after a restart. |
@@ -84,11 +99,11 @@ The bot retries missing or empty IDs twice in smaller requests containing just t
 - **Other posts** includes text, photos and documents that were not identified as videos. Unrecognized documents are listed in /issues for review.
 - **Filename only** is a subset of edited and unchanged files where metadata was unavailable. It does not increase the processed count.
 
-A batch read error pauses the task at the last committed checkpoint. Telegram FloodWait pauses requests before retrying. After a restart, use /status and then /resume to continue. Recovery is manual so restarting the container cannot silently start bulk edits. Detailed issue links are recorded for work processed by this version.
+If the task pauses after a read error, the last committed checkpoint is retained. After a restart, use /status and then /resume to continue. Recovery is manual so restarting the container cannot silently start bulk edits. Detailed issue links are recorded for work processed by this version.
 
 ## Progress on the VPS
 
-The default Compose volume captionbot_data is mounted at /data. Keep it across updates. Removing the volume, for example with docker compose down -v, removes checkpoints, the Telegram session and backups.
+The default Compose volume captionbot_data is mounted at /data. Keep it across updates. Removing the volume, for example with docker compose down -v, removes checkpoints, the Telegram sessions and backups.
 
 Read the latest snapshot with `docker compose exec bot cat /data/progress.json`. If the bot is stopped, use `docker compose run --rm --no-deps bot cat /data/progress.json` from the same project. Timestamps are UTC. The start link points to the requested first ID, which may be missing. The scan cursor, last processed link and last confirmed successful edit link are separate. A link stays null until that event occurs. Private links require channel access.
 
@@ -96,8 +111,8 @@ SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, m
 
 ## Speed and media handling
 
-- PROBE_WORKERS (1–8, default 4) limits concurrent metadata reads and ffprobe processes. Reduce to 2 on a small VPS if memory or CPU is tight. TgCrypto accelerates Pyrofork media transfers.
-- EDIT_DELAY (seconds, default 0.4) is the minimum interval between starting successive caption edits. Edits are sent in order. Network latency, server resources and Telegram limits affect throughput. Increase the interval if you see frequent waits.
+- PROBE_WORKERS (1–8, default 4) limits concurrent metadata reads and ffprobe processes **per bot**. With five bots, a value of 4 allows up to 20 simultaneous probes. On a 4-vCPU, 8 GB VPS, start with 2 per bot and monitor CPU, memory and throughput. TgCrypto accelerates Pyrofork media transfers.
+- EDIT_DELAY (seconds, default 0.4) is the minimum interval between successive caption edit starts on each bot. Each bot sends edits in order within its batch. Network latency, server resources and Telegram limits affect throughput. Increase the interval if you see frequent waits.
 - PROGRESS_INTERVAL (seconds, minimum 5, default 8) controls live updates. Saving progress does not wait for the next Telegram update.
 - MAX_CHUNKS (1–8, default 4) caps the prefix read in memory, in MiB. The bot requests fewer bytes than the known file size and skips probing files at or below 1 MiB or with unknown size. PROBE_TIMEOUT defaults to 20 seconds. Successful details are cached by file unique ID and chunk limit. No media files are stored on the VPS.
 - The bot skips an identical caption when its full text is already bold. Matching plain text is updated to bold.
@@ -106,4 +121,4 @@ SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, m
 
 ## Local tests
 
-With Python 3.11 or 3.12, install requirements.txt and run `python -m unittest -v`. Tests use a temporary database and mocked Telegram requests. Production also requires ffprobe, included in the Docker image.
+With Python 3.11 or 3.12, install requirements.txt and run `python -m unittest -v`. Tests use a temporary database and mocked Telegram requests. Run `python stress_fleet.py` for a separate 100,000-post simulation that stops at 45,231 edits, reopens the database and checks for duplicate or missing edits. Its local runtime does not estimate Telegram speed. Production also requires ffprobe, included in the Docker image.

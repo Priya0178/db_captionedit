@@ -1,4 +1,4 @@
-"""Scan in batches, prepare captions concurrently and apply them in ID order."""
+"""Scan in batches, prepare captions concurrently and verify captions in each batch."""
 
 import asyncio
 import logging
@@ -76,7 +76,7 @@ class Paused(Exception):
 
 
 class Editor:
-    def __init__(self, client, store, *, workers=4, delay=0.4, chunks=4, timeout=20):
+    def __init__(self, client, store, *, workers=4, delay=0.4, chunks=4, timeout=20, account=None):
         self.client = client
         self.store = store
         self.workers = workers
@@ -86,7 +86,9 @@ class Editor:
         self.stop = asyncio.Event()
         self.job = None
         self.next_edit = 0
-        self.wait_until = 0
+        self.account = account
+        self.wait_until = account.until if account else 0
+        self.stats = None
         self.probing = {}
 
     def check_stop(self):
@@ -104,8 +106,14 @@ class Editor:
 
     def cooldown(self, seconds):
         self.wait_until = max(self.wait_until, time.time() + seconds + 1)
-        if self.job:
+        if self.account:
+            self.account.defer(self.wait_until)
+            if self.stats is not None:
+                self.stats['until'] = self.wait_until
+                self.stats['floods'] += 1
+        elif self.job:
             self.job.wait_until = self.wait_until
+        if self.job:
             self.store.save(self.job)
 
     async def call(self, func, *args, confirming=False, **kwargs):
@@ -292,6 +300,10 @@ class Editor:
             filename_only = edit.outcome in ('edited', 'unchanged') and edit.caption == format_caption(
                 self.edit_media(edit.message).file_name, ''
             )
+            if self.stats is not None:
+                self.stats['checked'] += 1
+                self.stats['edited'] += int(edit.outcome == 'edited')
+                self.stats['last_id'] = edit.mid
             self.store.finish(self.job, edit.mid, edit.outcome, edit.reason, filename_only)
 
     async def edit_batch(self, rows):
@@ -345,15 +357,20 @@ class Editor:
         elapsed = time.monotonic() - self.since
         return display(job, (count - self.baseline) / elapsed if elapsed > 0 else 0)
 
+    async def process_queue(self, job):
+        while rows := self.store.batch(job, BATCH):
+            await self.edit_batch(rows)
+
     async def run(self, job):
         self.job = job
-        self.wait_until = job.wait_until
+        self.wait_until = max(self.wait_until, job.wait_until)
         self.start_phase()
         try:
             await self.scan(job)
             self.start_phase()
-            while rows := self.store.batch(job, BATCH):
-                await self.edit_batch(rows)
+            await self.process_queue(job)
+            if job.progress[0] != job.progress[1]:
+                raise RuntimeError('Queue still has unfinished work')
             job.state = 'errors' if job.failed else 'completed'
         except Paused:
             job.state = 'paused'

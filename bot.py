@@ -7,11 +7,12 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pyrogram import Client, filters, idle
+from pyrogram import filters, idle
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified
 
 from editor import Editor, Paused
+from fleet import Fleet, TeamEditor, bot_tokens
 from progress import Store, display
 
 load_dotenv()
@@ -41,15 +42,16 @@ if not (
         'PROBE_WORKERS (1-8) and PROGRESS_INTERVAL (>=5)'
     )
 store = Store(DATA_DIR, CHANNEL_ID)
-app = Client(
-    'captionbot',
+fleet = Fleet(
+    bot_tokens(os.environ['BOT_TOKEN'], os.getenv('WORKER_BOT_TOKENS', '')),
+    store,
     api_id=int(os.environ['API_ID']),
     api_hash=os.environ['API_HASH'],
-    bot_token=os.environ['BOT_TOKEN'],
     workdir=str(DATA_DIR),
     max_concurrent_transmissions=WORKERS,
     sleep_threshold=0,
 )
+app = fleet.main.client
 admin = filters.private & filters.user(ADMINS)
 plain = {'parse_mode': ParseMode.DISABLED, 'disable_web_page_preview': True}
 active = None
@@ -57,7 +59,8 @@ task = None
 HELP = """🎬 Channel caption editor
 /preview FIRST_ID LAST_ID — show up to 3 samples
 /apply FIRST_ID LAST_ID — scan and replace captions
-/status — latest saved progress and links
+/bots [VIDEO_ID] — check all bots and optionally read a post without edits
+/status — latest saved progress, per-bot stats and links
 /issues [task] [page] — open issues for one task
 /retry TASK_ID — recheck all open issues for that task
 /retry TASK_ID MESSAGE_ID — recheck just that post
@@ -132,7 +135,10 @@ def number(args):
 
 
 @app.on_message(
-    admin & filters.command(['preview', 'apply', 'resume', 'status', 'issues', 'retry', 'stop', 'start'])
+    admin
+    & filters.command(
+        ['preview', 'apply', 'resume', 'status', 'issues', 'retry', 'stop', 'start', 'bots']
+    )
 )
 async def handle(client, message):
     global active, task
@@ -140,6 +146,17 @@ async def handle(client, message):
     command = command.lower()
     if command == 'start':
         return await message.reply_text(HELP, **plain)
+    if command == 'bots':
+        try:
+            mid = number(args)
+            if mid and mid >= 2**31:
+                raise ValueError
+        except ValueError:
+            return await message.reply_text('Use /bots or /bots VIDEO_ID.')
+        if active or not fleet.ready or fleet.check_lock.locked():
+            note = '\nRun the video check when idle.' if mid else ''
+            return await message.reply_text(fleet.report() + note, **plain)
+        return await message.reply_text(await fleet.check(mid), **plain)
     if command == 'stop':
         if not active:
             return await message.reply_text('No task running. Check /status.')
@@ -170,6 +187,12 @@ async def handle(client, message):
             return await message.reply_text(display(job), **plain)
     if active:
         return await message.reply_text('A task is running. Use /status or /stop.')
+    multi = len(fleet.accounts) > 1
+    if multi:
+        if not fleet.ready or fleet.check_lock.locked():
+            return await message.reply_text('Checking bots. Use /bots in a moment.')
+        if fleet.main.error:
+            return await message.reply_text(f'Main bot unavailable ({fleet.main.error}). Check /bots.')
     preview = None
     if command == 'retry':
         try:
@@ -208,21 +231,29 @@ async def handle(client, message):
             ):
                 return await message.reply_text(f'This range is paused. Use /resume {previous.id}.')
             job = store.create(first, last)
-    active = Editor(client, store, workers=WORKERS, delay=DELAY, chunks=CHUNKS, timeout=TIMEOUT)
+    options = {'workers': WORKERS, 'delay': DELAY, 'chunks': CHUNKS, 'timeout': TIMEOUT}
+    active = TeamEditor(fleet, store, **options) if multi else Editor(client, store, **options)
     task = asyncio.create_task(execute(active, message, job, preview))
 
 
 async def main():
     async with app:
         try:
+            if app.me.id != fleet.main.bot_id or not app.me.is_bot:
+                raise RuntimeError('Main session and BOT_TOKEN belong to different accounts.')
+            await fleet.start()
             await idle()
         finally:
-            if active:
-                active.stop.set()
-                try:
-                    await asyncio.wait_for(task, 6)
-                except TimeoutError:
-                    LOG.info('Shutdown. Check /status on restart.')
+            fleet.ready = False
+            try:
+                if active:
+                    active.stop.set()
+                    try:
+                        await asyncio.wait_for(task, 8)
+                    except TimeoutError:
+                        LOG.info('Shutdown. Check /status on restart.')
+            finally:
+                await fleet.close()
 
 
 if __name__ == '__main__':
