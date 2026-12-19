@@ -71,6 +71,24 @@ def duration_text(*values):
     return 'None'
 
 
+def quality_label(height):
+    if type(height) is not int or height < 1:
+        return 'None'
+    for ceiling, label in ((480, '480p'), (720, '720p'), (1080, '1080p'), (2160, '4k')):
+        if height <= ceiling:
+            return label
+    return f'{height}p'
+
+
+def cached_quality(details):
+    """Upgrade raw heights in old cached text without streaming the media again."""
+    return re.sub(
+        r'^🎬([0-9]{1,6})p(?= ⏳)',
+        lambda match: '🎬' + quality_label(int(match[1])),
+        details,
+    )
+
+
 def caption_details(data):
     streams = data.get('streams') or []
     video = next(
@@ -83,8 +101,7 @@ def caption_details(data):
     )
     if not video:
         return ''
-    height = video.get('height')
-    quality = f'{height}p' if isinstance(height, int) and height > 0 else 'None'
+    quality = quality_label(video.get('height'))
     duration = duration_text((data.get('format') or {}).get('duration'), video.get('duration'))
     audio = languages(streams, 'audio')
     subtitles = languages(streams, 'subtitle')

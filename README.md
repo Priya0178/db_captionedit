@@ -35,6 +35,16 @@ The first line shows the original filename, including its extension, when availa
 
 Preview a small range with `/preview 1 20`. After the update, `/resume` continues pending files with the new layout. To change previously processed messages, run `/apply` again for those IDs. Cached audio and subtitle details are reused. Each message gets its own filename even when several messages share the same media.
 
+The quality label uses the video height, including cached heights. It does not resize the video.
+
+| Height in pixels | Caption |
+| --- | --- |
+| 1–480 | 480p |
+| 481–720 | 720p |
+| 721–1080 | 1080p |
+| 1081–2160 | 4k |
+| Above 2160 | Original height followed by p |
+
 ## Commands
 
 | Bot command | What happens |
@@ -42,6 +52,8 @@ Preview a small range with `/preview 1 20`. After the update, `/resume` continue
 | /preview 1 20 | Show up to three proposed captions. Stops after three samples. No channel edits or changes to the saved job. |
 | /apply 1 20 | Scan message IDs 1 through 20, then replace eligible captions. |
 | /status | Show the current or most recently updated job, even after a restart. |
+| /issues | Show up to 10 direct post links and reasons, with failed or skipped edits first. |
+| /issues 5 2 | Show page 2 for task #5. |
 | /stop | Pause safely. An in-flight request may finish. |
 | /resume | Continue the latest job from its saved queue. If only failures remain, retry those files. |
 | /status 5 | Look up task #5, including an older task. |
@@ -49,7 +61,19 @@ Preview a small range with `/preview 1 20`. After the update, `/resume` continue
 
 For a large range, /apply 1 100000 means **message IDs**, inclusive. It may contain fewer than 100,000 files. The first progress bar counts IDs scanned in batches of 200 and shows videos found so far. Text, photos and missing messages do not inflate the video total. The second bar shows the exact number of candidate files, processed count, remaining queue, successful edits, unchanged captions, skipped files, failures and estimated time for the current phase. The estimate starts after progress is measured. One Telegram message is refreshed periodically.
 
-Files deleted or replaced between scan and processing are skipped. Failed edits are counted separately from unprocessed files. Check failures even at 100%. A batch read error pauses the task at the last committed batch. Telegram FloodWait pauses requests before retrying. After a restart, use /status and then /resume to continue. Recovery is manual so restarting the container cannot silently start bulk edits.
+## Checking missed captions
+
+The bot retries missing or empty IDs twice in smaller requests containing just those IDs. It verifies writes by reading the posts back from the channel in groups of up to 10, so progress can lag slightly. If the old caption remains, it retries the edit once and checks again. A different file or a new caption from another admin stops the automatic retry.
+
+- **Edited** means the expected caption and bold formatting were confirmed on the same media after sending an edit.
+- **Unchanged** means the requested bold caption was already present, or Telegram reported no change and a fresh read confirmed it.
+- **Failed** includes unconfirmed edits and files that became unavailable after scanning. Use /issues to check the reason. Once processing finishes, /resume retries failed files. Review any competing admin edits first.
+- **Skipped** means a scanned file changed or was replaced. Check the linked post before applying a new task to that ID.
+- **Unavailable IDs** includes deleted or inaccessible posts and IDs still missing during the initial scan. These are outside the file total. If a post exists, check access and use /apply with the same ID twice to rescan it.
+- **Other posts** includes text, photos and documents that were not identified as videos. Unrecognized documents are listed in /issues for review.
+- **Filename only** is a subset of edited and unchanged files where metadata was unavailable. It does not increase the processed count.
+
+A batch read error pauses the task at the last committed checkpoint. Telegram FloodWait pauses requests before retrying. After a restart, use /status and then /resume to continue. Recovery is manual so restarting the container cannot silently start bulk edits. Detailed issue links are recorded for work processed by this version.
 
 ## Progress on the VPS
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -24,7 +25,7 @@ def video(mid, uid=None):
         file_size=5000000,
         file_id=str(mid),
     )
-    return SimpleNamespace(
+    post = SimpleNamespace(
         id=mid,
         empty=False,
         video=media,
@@ -32,8 +33,16 @@ def video(mid, uid=None):
         caption='old',
         caption_entities=[],
         reply_markup=None,
-        edit_caption=AsyncMock(),
     )
+
+    def apply_caption(caption, **kwargs):
+        post.caption = caption
+        post.caption_entities = kwargs['caption_entities']
+        return copy(post)
+
+    post.save = apply_caption
+    post.edit_caption = AsyncMock(side_effect=apply_caption)
+    return post
 
 
 class EditorTests(unittest.IsolatedAsyncioTestCase):
@@ -60,7 +69,7 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(channel, CHANNEL)
         self.assertEqual(replies, 0)
         self.assertLessEqual(len(ids), 200)
-        return [self.messages[i] for i in ids if i in self.messages]
+        return [copy(self.messages[i]) for i in ids if i in self.messages]
 
     def snapshot(self):
         return json.loads((self.path / 'progress.json').read_text())
@@ -70,7 +79,12 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
         self.messages[4].document, self.messages[4].video = self.messages[4].video, None
         self.messages[5].caption = '5.mkv\n\n🎬720p ⏳None\n🔊None\n💬None'
         self.messages[5].caption_entities = [bold_caption(self.messages[5].caption)]
-        self.messages[6].edit_caption.side_effect = MessageNotModified()
+
+        def already_applied(*args, **kwargs):
+            self.messages[6].save(*args, **kwargs)
+            raise MessageNotModified()
+
+        self.messages[6].edit_caption.side_effect = already_applied
         self.messages[7] = SimpleNamespace(id=7, empty=False, video=None, document=None)
         self.messages[8] = SimpleNamespace(id=8, empty=True)
         job = self.store.create(1, 10)
@@ -89,7 +103,10 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
     async def test_scan_error_and_resume_at_first_unread_batch(self):
         self.messages = {1: video(1), 255: video(255)}
         job = self.store.create(1, 300)
-        self.client.get_messages.side_effect = [[self.messages[1]], RuntimeError('read failed')]
+        first = [self.messages[1]] + [
+            SimpleNamespace(id=i, empty=False, video=None, document=None) for i in range(2, 201)
+        ]
+        self.client.get_messages.side_effect = [first, RuntimeError('read failed')]
         with self.assertLogs('editor', level='ERROR'):
             await self.editor.run(job)
         self.assertEqual(self.snapshot()['scanned_to'], 200)
@@ -104,7 +121,12 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_resume_keeps_original_and_skips_finished_files(self):
         self.messages = {i: video(i) for i in range(1, 9)}
-        self.messages[2].edit_caption.side_effect = lambda *a, **kw: self.editor.stop.set()
+
+        def stop_after_send(*args, **kwargs):
+            self.messages[2].save(*args, **kwargs)
+            self.editor.stop.set()
+
+        self.messages[2].edit_caption.side_effect = stop_after_send
         job = self.store.create(1, 8)
         await self.editor.run(job)
         self.assertEqual((job.state, job.last_edited, job.pending), ('paused', 2, 6))
@@ -137,12 +159,13 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retry_only_failed_and_skip_replaced_media(self):
         self.messages = {i: video(i) for i in range(1, 4)}
-        self.messages[1].edit_caption.side_effect = [BadRequest('error'), None]
+        self.messages[1].edit_caption.side_effect = BadRequest('error')
         job = self.store.create(1, 3)
         await self.editor.scan(job)
         self.messages[2] = video(2, 'changed')
         with self.assertLogs('editor', level='WARNING'):
             await self.editor.run(job)
+        self.messages[1].edit_caption.side_effect = self.messages[1].save
         self.assertEqual((job.state, job.edited, job.skipped, job.failed), ('errors', 1, 1, 1))
         self.store.resume(job)
         await self.worker().run(job)
@@ -165,7 +188,12 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
         self.probe.side_effect = probe
         for i in range(1, 12):
             msg = self.messages[i] = video(i, str(i % 4))
-            msg.edit_caption.side_effect = lambda *a, mid=i, **k: sent.append(mid)
+
+            def record(*args, mid=i, **kwargs):
+                sent.append(mid)
+                return self.messages[mid].save(*args, **kwargs)
+
+            msg.edit_caption.side_effect = record
         await self.editor.run(self.store.create(1, 11))
         self.assertEqual(sent, list(range(1, 12)))
         self.assertEqual(peak, 3)
@@ -214,7 +242,13 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_repeated_flood_wait_retries_the_same_edit(self):
         msg = self.messages[1] = video(1)
-        msg.edit_caption.side_effect = [FloodWait(10), FloodWait(20), None]
+
+        def limited(*args, **kwargs):
+            if msg.edit_caption.await_count < 3:
+                raise FloodWait(msg.edit_caption.await_count * 10)
+            return msg.save(*args, **kwargs)
+
+        msg.edit_caption.side_effect = limited
         job = self.store.create(1, 1)
         with patch('editor.time.time', return_value=100) as clock:
 
@@ -282,3 +316,141 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
         (entity,) = edit.kwargs['caption_entities']
         self.assertEqual(entity.type, MessageEntityType.BOLD)
         self.assertEqual(entity.length, len(msg.video.file_name.encode('utf-16-le')) // 2)
+
+    async def test_partial_batches_recover_only_missing_ids_at_each_phase(self):
+        self.messages = {i: video(i) for i in (1, 2, 3)}
+        responses = [[1], [2, 3], [1, 2], [3], [2, 3], [1]]
+
+        async def fetch(channel, ids, replies):
+            return [copy(self.messages[i]) for i in responses.pop(0)]
+
+        self.client.get_messages.side_effect = fetch
+        job = self.store.create(1, 3)
+        await self.editor.run(job)
+        self.assertEqual((job.edited, job.unavailable, job.failed), (3, 0, 0))
+        self.assertEqual(
+            [call.args[1] for call in self.client.get_messages.await_args_list],
+            [[1, 2, 3], [2, 3], [1, 2, 3], [3], [1, 2, 3], [1]],
+        )
+        for msg in self.messages.values():
+            msg.edit_caption.assert_awaited_once()
+
+    async def test_unavailable_scan_ids_have_links_without_inflating_unchanged(self):
+        self.messages = {1: video(1), 3: SimpleNamespace(id=3, empty=True)}
+        job = self.store.create(1, 3)
+        await self.editor.run(job)
+        self.assertEqual((job.total, job.edited, job.unchanged, job.unavailable), (1, 1, 0, 2))
+        self.assertIn('Unavailable IDs 2', display(job))
+        self.reopen()
+        report = self.store.issues(self.store.load())
+        self.assertIn(job.link(2), report)
+        self.assertIn(job.link(3), report)
+
+    async def test_unchanged_old_caption_is_retried_and_verified(self):
+        msg = self.messages[1] = video(1)
+
+        def lost_first_send(*args, **kwargs):
+            if msg.edit_caption.await_count == 1:
+                return None
+            return msg.save(*args, **kwargs)
+
+        msg.edit_caption.side_effect = lost_first_send
+        job = self.store.create(1, 1)
+        await self.editor.run(job)
+        self.assertEqual(msg.edit_caption.await_count, 2)
+        self.assertEqual((job.edited, job.unchanged, job.failed), (1, 0, 0))
+        self.assertIn('720p', msg.caption)
+
+    async def test_unconfirmed_edit_is_retryable_and_never_reported_as_success(self):
+        self.messages = {1: video(1), 2: video(2)}
+        msg = self.messages[2]
+        msg.edit_caption.side_effect = None
+        msg.edit_caption.return_value = None
+        job = self.store.create(1, 2)
+        await self.editor.run(job)
+        self.assertEqual(msg.edit_caption.await_count, 2)
+        self.assertEqual((job.edited, job.unchanged, job.failed, job.last_edited), (1, 0, 1, 1))
+        self.assertEqual(job.state, 'errors')
+        self.assertIn(job.link(2), self.store.issues(job))
+        self.reopen()
+        job = self.store.load()
+        msg.edit_caption.side_effect = msg.save
+        self.store.resume(job)
+        await self.worker().run(job)
+        self.assertEqual((job.edited, job.failed, job.last_edited), (2, 0, 2))
+        self.assertNotIn(job.link(2), self.store.issues(job))
+        self.messages[1].edit_caption.assert_awaited_once()
+
+    async def test_no_automatic_overwrite_when_caption_changes_during_confirmation(self):
+        msg = self.messages[1] = video(1)
+
+        def concurrent_change(*args, **kwargs):
+            msg.caption = 'another admin edited this'
+
+        msg.edit_caption.side_effect = concurrent_change
+        job = self.store.create(1, 1)
+        await self.editor.run(job)
+        msg.edit_caption.assert_awaited_once()
+        self.assertEqual((job.edited, job.failed), (0, 1))
+        self.assertIn('Caption changed', self.store.issues(job))
+
+    async def test_missing_after_scan_is_retryable(self):
+        msg = self.messages[1] = video(1)
+        job = self.store.create(1, 1)
+        await self.editor.scan(job)
+        self.messages.clear()
+        await self.editor.run(job)
+        self.assertEqual((job.failed, job.skipped, job.unchanged), (1, 0, 0))
+        self.assertIn('Unavailable after scan', self.store.issues(job))
+        self.messages[1] = msg
+        self.store.resume(job)
+        await self.worker().run(job)
+        self.assertEqual((job.edited, job.failed), (1, 0))
+
+    async def test_resume_relabels_v4_pending_target_and_v2_cache(self):
+        msg = self.messages[1] = video(1)
+        job = self.store.create(1, 1)
+        self.store.scanned(job, 1, [(1, '1')])
+        details = '🎬1440p ⏳1m30s\n🔊English\n💬None'
+        self.store.cache('v2:4:1', details)
+        self.store.prepare(job, msg, 'v4:1.mkv\n\n' + details)
+        await self.editor.run(job)
+        self.probe.assert_not_awaited()
+        self.assertEqual(msg.caption, '1.mkv\n\n🎬4k ⏳1m30s\n🔊English\n💬None')
+
+    async def test_filename_only_is_visible_as_subset(self):
+        self.messages[1] = video(1)
+        self.probe.return_value = {}
+        job = self.store.create(1, 1)
+        await self.editor.run(job)
+        self.assertEqual((job.filename_only, job.edited, job.processed), (1, 1, 1))
+        self.assertIn('Filename only', self.store.issues(job))
+
+    async def test_lost_response_is_read_back_before_resending(self):
+        msg = self.messages[1] = video(1)
+
+        def timeout(*args, **kwargs):
+            msg.save(*args, **kwargs)
+            raise TimeoutError()
+
+        msg.edit_caption.side_effect = timeout
+        job = self.store.create(1, 1)
+        with self.assertLogs('editor', level='WARNING'):
+            await self.editor.run(job)
+        msg.edit_caption.assert_awaited_once()
+        self.assertEqual((job.edited, job.failed), (1, 0))
+
+    async def test_other_documents_and_issue_pagination(self):
+        msg = self.messages[1] = video(1)
+        msg.video, msg.document = (
+            None,
+            SimpleNamespace(file_name='file.zip', mime_type='application/zip'),
+        )
+        job = self.store.create(1, 11)
+        await self.editor.run(job)
+        self.assertEqual((job.total, job.other_docs, job.unavailable), (0, 1, 10))
+        msg.edit_caption.assert_not_awaited()
+        page = self.store.issues(job)
+        self.assertIn('Document not identified as video', page)
+        self.assertIn(f'/issues {job.id} 2', page)
+        self.assertIn(job.link(11), self.store.issues(job, 2))

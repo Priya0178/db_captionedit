@@ -58,6 +58,7 @@ HELP = """🎬 Channel caption editor
 /preview FIRST_ID LAST_ID — show up to 3 samples
 /apply FIRST_ID LAST_ID — scan and replace captions
 /status — latest saved progress and links
+/issues [task] [page] — affected posts and reasons
 /stop — pause safely
 /resume — continue after a pause or restart, or retry failed edits
 /status 5 and /resume 5 select task #5.
@@ -124,7 +125,9 @@ def number(args):
     return int(args[0])
 
 
-@app.on_message(admin & filters.command(['preview', 'apply', 'resume', 'status', 'stop', 'start']))
+@app.on_message(
+    admin & filters.command(['preview', 'apply', 'resume', 'status', 'issues', 'stop', 'start'])
+)
 async def handle(client, message):
     global active, task
     command, *args = message.command
@@ -136,13 +139,22 @@ async def handle(client, message):
             return await message.reply_text('No task running. Check /status.')
         active.stop.set()
         return await message.reply_text('Stopping after the current operation. Check /status.')
-    if command in ('status', 'resume'):
+    if command in ('status', 'resume', 'issues'):
         try:
+            if command == 'issues':
+                page = number(args[1:]) or 1
+                if page > 2**31:
+                    raise ValueError
+                args = args[:1]
             job = store.load(number(args))
         except ValueError:
-            return await message.reply_text('Use /status or /resume with an optional task number.')
+            return await message.reply_text(
+                'Use /status [task], /resume [task] or /issues [task] [page].'
+            )
         if not job:
             return await message.reply_text('No matching task. Use /start for commands.')
+        if command == 'issues':
+            return await message.reply_text(store.issues(job, page), **plain)
         if command == 'status':
             if active and active.job and active.job.id == job.id:
                 return await message.reply_text(active.status(), **plain)

@@ -28,6 +28,9 @@ class Job:
     unchanged: int = 0
     skipped: int = 0
     failed: int = 0
+    unavailable: int = 0
+    other_docs: int = 0
+    filename_only: int = 0
     last_processed: int | None = None
     last_edited: int | None = None
     state: str = 'running'
@@ -90,6 +93,8 @@ class Store:
                 PRIMARY KEY(job, mid));
             CREATE INDEX IF NOT EXISTS pending ON queue(job, mid) WHERE error IS NULL;
             CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, details TEXT);
+            CREATE TABLE IF NOT EXISTS issues (
+                job INTEGER, mid INTEGER, reason TEXT, PRIMARY KEY(job, mid));
         """)
         job = self.load()
         if job:
@@ -129,12 +134,22 @@ class Store:
         except OSError:
             LOG.exception('Could not refresh progress.json. SQLite checkpoint is intact.')
 
-    def scanned(self, job, count, files):
+    def scanned(self, job, count, files, unavailable=(), other_docs=()):
         with self.db:
             self.db.executemany(
                 'INSERT INTO queue(job, mid, uid) VALUES (?,?,?)',
                 [(job.id, mid, uid) for mid, uid in files],
             )
+            self.db.executemany(
+                'INSERT INTO issues(job, mid, reason) VALUES (?,?,?)',
+                [(job.id, mid, 'Unavailable during scan') for mid in unavailable],
+            )
+            self.db.executemany(
+                'INSERT INTO issues(job, mid, reason) VALUES (?,?,?)',
+                [(job.id, mid, 'Document not identified as video') for mid in other_docs],
+            )
+            job.other_docs += len(other_docs)
+            job.unavailable += len(unavailable)
             job.scanned += count
             job.total += len(files)
             self.save(job)
@@ -151,6 +166,10 @@ class Store:
     def resume(self, job):
         with self.db:
             if not job.scanning and not job.pending and job.failed:
+                self.db.execute(
+                    'DELETE FROM issues WHERE job=? AND mid IN (SELECT mid FROM queue WHERE job=?)',
+                    (job.id, job.id),
+                )
                 self.db.execute('UPDATE queue SET error=NULL WHERE job=?', (job.id,))
                 job.failed = 0
             job.state, job.error = 'running', ''
@@ -170,17 +189,44 @@ class Store:
                 'UPDATE queue SET target=? WHERE job=? AND mid=?', (caption, job.id, message.id)
             )
 
-    def finish(self, job, mid, outcome, error=None):
+    def finish(self, job, mid, outcome, error=None, filename_only=False):
         with self.db:
             if outcome == 'failed':
                 self.db.execute('UPDATE queue SET error=? WHERE job=? AND mid=?', (error, job.id, mid))
             else:
                 self.db.execute('DELETE FROM queue WHERE job=? AND mid=?', (job.id, mid))
+            if filename_only:
+                job.filename_only += 1
+                error = 'Filename only (metadata unavailable)'
+            if error:
+                self.db.execute('INSERT OR REPLACE INTO issues VALUES (?,?,?)', (job.id, mid, error))
             setattr(job, outcome, getattr(job, outcome) + 1)
             job.last_processed = mid
             if outcome == 'edited':
                 job.last_edited = mid
             self.save(job)
+
+    def issues(self, job, page=1):
+        rows = self.db.execute(
+            """
+            SELECT mid, reason FROM issues WHERE job=?
+            ORDER BY CASE reason
+                WHEN 'Unavailable during scan' THEN 3
+                WHEN 'Document not identified as video' THEN 2
+                WHEN 'Filename only (metadata unavailable)' THEN 1
+                ELSE 0 END, mid
+            LIMIT 11 OFFSET ?
+            """,
+            (job.id, (page - 1) * 10),
+        ).fetchall()
+        lines = [f'Task #{job.id} · Issues · Page {page}']
+        for mid, reason in rows[:10]:
+            lines.append(f'{reason}\n{job.link(mid)}')
+        if len(rows) > 10:
+            lines.append(f'Next  /issues {job.id} {page + 1}')
+        if not rows:
+            lines.append('No recorded issues on this page.')
+        return '\n\n'.join(lines)
 
     def cached(self, key):
         row = self.db.execute('SELECT details FROM cache WHERE key=?', (key,)).fetchone()
@@ -218,6 +264,13 @@ def display(job, speed=0):
             f'⏭ Unchanged {job.unchanged:,}  ·  Skipped {job.skipped:,}',
             f'⚠️ Failed {job.failed:,}',
         ]
+    other = job.scanned - job.total - job.unavailable
+    if job.unavailable or other:
+        lines.append(f'🔎 Unavailable IDs {job.unavailable:,}  ·  Other posts {other:,}')
+    if job.filename_only:
+        lines.append(f'📝 Filename only {job.filename_only:,} (included above)')
+    if job.failed or job.skipped or job.unavailable or job.filename_only or job.other_docs:
+        lines.append(f'View links  /issues {job.id}')
     wait = int(job.wait_until - time.time())
     if wait > 0:
         lines.append(f'⏳ Telegram wait  {wait}s')

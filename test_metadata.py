@@ -7,6 +7,28 @@ from metadata import CHUNK, format_caption, inspect_media, make_caption
 
 
 class MetadataTests(unittest.IsolatedAsyncioTestCase):
+    def test_quality_ranges_include_both_boundaries(self):
+        for height, expected in (
+            (None, 'None'),
+            (0, 'None'),
+            (1, '480p'),
+            (360, '480p'),
+            (480, '480p'),
+            (481, '720p'),
+            (720, '720p'),
+            (721, '1080p'),
+            (1080, '1080p'),
+            (1081, '4k'),
+            (1440, '4k'),
+            (2160, '4k'),
+            (2161, '2161p'),
+        ):
+            with self.subTest(height=height):
+                data = {'streams': [{'codec_type': 'video', 'height': height, 'duration': 5}]}
+                self.assertEqual(
+                    make_caption('file.mkv', data), f'file.mkv\n\n🎬{expected} ⏳5s\n🔊None\n💬None'
+                )
+
     def test_exact_caption_and_separate_language_lists(self):
         data = {
             'streams': [

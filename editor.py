@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections import deque
+from dataclasses import dataclass
 
 from pyrogram.enums import MessageEntityType, ParseMode
 from pyrogram.errors import (
@@ -13,15 +14,16 @@ from pyrogram.errors import (
     FloodWait,
     MessageNotModified,
 )
-from pyrogram.types import MessageEntity
+from pyrogram.types import Message, MessageEntity
 
-from metadata import caption_details, format_caption, inspect_media
+from metadata import cached_quality, caption_details, format_caption, inspect_media
 from progress import display
 
 BATCH = 200
-# Reuse cached metadata while rebuilding queued captions with the new spacing.
+VERIFY_BATCH = 10
+# Old cached heights can be relabelled. Rebuild queued captions made before the change.
 DETAILS_PREFIX = 'v2:'
-CAPTION_PREFIX = 'v4:'
+CAPTION_PREFIX = 'v5:'
 VIDEO_EXTENSIONS = ('.mkv', '.mp4', '.avi', '.mov', '.webm', '.m4v', '.ts')
 LOG = logging.getLogger(__name__)
 
@@ -42,11 +44,30 @@ def video_of(message):
         return message.video
     doc = message.document
     if doc and (
-        (doc.mime_type or '').startswith('video/')
-        or (doc.file_name or '').lower().endswith(VIDEO_EXTENSIONS)
+        (doc.mime_type or '').strip().lower().startswith('video/')
+        or (doc.file_name or '').strip().lower().endswith(VIDEO_EXTENSIONS)
     ):
         return doc
     return None
+
+
+def matches(message, caption):
+    if message.caption != caption:
+        return False
+    length = len(caption.encode('utf-16-le')) // 2
+    return any(
+        e.type == MessageEntityType.BOLD and e.offset == 0 and e.length == length
+        for e in message.caption_entities or []
+    )
+
+
+@dataclass
+class Edit:
+    mid: int
+    message: Message | None
+    caption: str | None
+    outcome: str = ''
+    reason: str | None = None
 
 
 class Paused(Exception):
@@ -86,13 +107,14 @@ class Editor:
             self.job.wait_until = self.wait_until
             self.store.save(self.job)
 
-    async def call(self, func, *args, **kwargs):
+    async def call(self, func, *args, confirming=False, **kwargs):
         """Share Telegram flood waits across the scan, probes and edits."""
         attempt = 0
         while True:
             while self.wait_until > time.time():
                 await self.wait(self.wait_until - time.time())
-            self.check_stop()
+            if not confirming:
+                self.check_stop()
             try:
                 return await func(*args, **kwargs)
             except FloodWait as exc:
@@ -103,9 +125,21 @@ class Editor:
                 await self.wait(2**attempt)
                 attempt += 1
 
-    async def messages(self, ids):
-        result = await self.call(self.client.get_messages, self.store.channel, ids, replies=0)
-        return {m.id: m for m in result if m and not m.empty}
+    async def messages(self, ids, *, confirming=False):
+        # Never discard the good results of a partial batch. Re-read only missing IDs.
+        found = {}
+        missing = ids
+        for attempt in range(3):
+            result = await self.call(
+                self.client.get_messages, self.store.channel, missing, replies=0, confirming=confirming
+            )
+            found.update((m.id, m) for m in result if m and not m.empty)
+            missing = [mid for mid in missing if mid not in found]
+            if not missing or (confirming and self.stop.is_set()):
+                break
+            if attempt == 1:
+                await self.wait(0.25)
+        return found
 
     async def scan(self, job):
         while job.scanning:
@@ -115,7 +149,13 @@ class Editor:
             files = [
                 (mid, media.file_unique_id) for mid in ids if (media := video_of(messages.get(mid)))
             ]
-            self.store.scanned(job, len(ids), files)
+            unavailable = [mid for mid in ids if mid not in messages]
+            other_docs = [
+                mid
+                for mid in ids
+                if (msg := messages.get(mid)) and not msg.video and msg.document and not video_of(msg)
+            ]
+            self.store.scanned(job, len(ids), files, unavailable, other_docs)
             await asyncio.sleep(0)
 
     async def details(self, media):
@@ -123,7 +163,7 @@ class Editor:
         if key:
             cached = self.store.cached(key)
             if cached is not None:
-                return cached
+                return cached_quality(cached)
             if key in self.probing:
                 return await self.probing[key]
 
@@ -150,32 +190,78 @@ class Editor:
             return target.removeprefix(CAPTION_PREFIX)
         return format_caption(media.file_name, await self.details(media))
 
-    async def edit(self, message, caption):
+    async def send(self, edit):
+        message, caption = edit.message, edit.caption
+        if message is None:
+            edit.outcome, edit.reason = 'failed', 'Unavailable after scan'
+            return
         if caption is None:
-            return 'skipped'
-        bold = bold_caption(caption)
-        if message.caption == caption and any(
-            e.type == bold.type and e.offset == 0 and e.length == bold.length
-            for e in message.caption_entities or []
-        ):
-            return 'unchanged'
+            edit.outcome, edit.reason = 'skipped', 'Media changed after scan'
+            return
+        if matches(message, caption):
+            edit.outcome = 'unchanged'
+            return
         await self.wait(self.next_edit - time.monotonic())
         self.store.prepare(self.job, message, CAPTION_PREFIX + caption)
 
-        async def send():
+        async def submit():
             self.next_edit = time.monotonic() + self.delay
-            return await message.edit_caption(
-                caption,
-                parse_mode=ParseMode.DISABLED,
-                caption_entities=[bold],
-                reply_markup=message.reply_markup,
-            )
+            try:
+                await message.edit_caption(
+                    caption,
+                    parse_mode=ParseMode.DISABLED,
+                    caption_entities=[bold_caption(caption)],
+                    reply_markup=message.reply_markup,
+                )
+            except OSError:
+                # A lost response may mean the edit already landed. Verify before any resend.
+                LOG.warning('No edit response on %s, checking channel', edit.mid)
 
         try:
-            await self.call(send)
+            await self.call(submit)
+            edit.outcome = 'sent'
         except MessageNotModified:
-            return 'unchanged'
-        return 'edited'
+            edit.outcome = 'not_modified'
+        except (ChannelPrivate, ChatAdminRequired):
+            raise
+        except BadRequest as exc:
+            LOG.warning('Edit failed on %s: %s', edit.mid, type(exc).__name__)
+            edit.outcome, edit.reason = 'failed', type(exc).__name__
+
+    async def verify(self, edits):
+        """Count edits only after a fresh channel read. Keep the queue intact until then."""
+        pending = [edit for edit in edits if edit.outcome in ('sent', 'not_modified')]
+        for attempt in range(2):
+            if not pending:
+                break
+            posts = await self.messages([edit.mid for edit in pending], confirming=True)
+            retry = []
+            for edit in pending:
+                current = posts.get(edit.mid)
+                media = video_of(current)
+                if current is None:
+                    edit.outcome, edit.reason = 'failed', 'Could not verify edit'
+                elif not media or media.file_unique_id != video_of(edit.message).file_unique_id:
+                    edit.outcome, edit.reason = 'skipped', 'Media replaced during edit'
+                elif matches(current, edit.caption):
+                    edit.outcome = 'edited' if edit.outcome == 'sent' else 'unchanged'
+                elif current.caption != edit.message.caption and current.caption != edit.caption:
+                    # Another admin changed this post. Never overwrite that change on an automatic retry.
+                    edit.outcome, edit.reason = 'failed', 'Caption changed during edit'
+                elif attempt or self.stop.is_set():
+                    edit.outcome, edit.reason = 'failed', 'Caption or bold formatting not confirmed'
+                else:
+                    edit.message = current
+                    await self.send(edit)
+                    if edit.outcome in ('sent', 'not_modified'):
+                        retry.append(edit)
+            pending = retry
+
+        for edit in edits:
+            filename_only = edit.outcome in ('edited', 'unchanged') and edit.caption == format_caption(
+                video_of(edit.message).file_name, ''
+            )
+            self.store.finish(self.job, edit.mid, edit.outcome, edit.reason, filename_only)
 
     async def edit_batch(self, rows):
         messages = await self.messages([row[0] for row in rows])
@@ -192,21 +278,26 @@ class Editor:
         try:
             for _ in range(min(len(rows), self.workers)):
                 schedule()
+            staged = []
+            last_check = time.monotonic()
             while pending:
-                self.check_stop()
-                mid, task = pending.popleft()
-                caption = await task
-                self.check_stop()
-                schedule()
                 try:
-                    result = await self.edit(messages.get(mid), caption)
-                except (ChannelPrivate, ChatAdminRequired):
+                    self.check_stop()
+                    mid, task = pending.popleft()
+                    caption = await task
+                    self.check_stop()
+                    schedule()
+                    edit = Edit(mid, messages.get(mid), caption)
+                    await self.send(edit)
+                    staged.append(edit)
+                except Paused:
+                    if staged:
+                        await self.verify(staged)
                     raise
-                except BadRequest as exc:
-                    LOG.warning('Edit failed on %s: %s', mid, type(exc).__name__)
-                    self.store.finish(self.job, mid, 'failed', type(exc).__name__)
-                else:
-                    self.store.finish(self.job, mid, result)
+                if len(staged) >= VERIFY_BATCH or not pending or time.monotonic() - last_check >= 4:
+                    await self.verify(staged)
+                    staged.clear()
+                    last_check = time.monotonic()
                 await asyncio.sleep(0)
         finally:
             for _, task in pending:
