@@ -1,138 +1,193 @@
 """Admin-operated Telegram channel caption editor."""
+
 import asyncio
 import logging
+import math
 import os
-import sqlite3
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pyrogram import Client, filters
+from pyrogram import Client, filters, idle
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified
-from metadata import inspect_media, make_caption
+
+from editor import Editor, Paused
+from progress import Store, display
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 LOG = logging.getLogger('captionbot')
-API_ID = int(os.environ['API_ID'])
-API_HASH = os.environ['API_HASH']
-BOT_TOKEN = os.environ['BOT_TOKEN']
 CHANNEL_ID = int(os.environ['CHANNEL_ID'])
 ADMINS = [int(x) for x in os.environ['ADMINS'].replace(',', ' ').split()]
-if not ADMINS:
-    raise ValueError('ADMINS must contain at least one Telegram user ID')
+if not ADMINS or CHANNEL_ID >= -1000000000000:
+    raise ValueError('Set numeric ADMINS and the full Telegram channel ID starting with -100')
 DATA_DIR = Path(os.getenv('DATA_DIR', '/data'))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-MAX_CHUNKS = int(os.getenv('MAX_CHUNKS', '4'))
+CHUNKS = int(os.getenv('MAX_CHUNKS', '4'))
 TIMEOUT = int(os.getenv('PROBE_TIMEOUT', '20'))
-DELAY = float(os.getenv('EDIT_DELAY', '1'))
-if not 1 <= MAX_CHUNKS <= 8 or TIMEOUT < 1 or DELAY < 0:
-    raise ValueError('Set MAX_CHUNKS to 1-8, PROBE_TIMEOUT >= 1 and EDIT_DELAY >= 0')
-db = sqlite3.connect(DATA_DIR / 'captions.sqlite3')
-db.execute('CREATE TABLE IF NOT EXISTS backups (chat_id INTEGER, message_id INTEGER, caption TEXT, entities TEXT, PRIMARY KEY(chat_id, message_id))')
-db.commit()
-app = Client('captionbot', api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, workdir=str(DATA_DIR))
-lock = asyncio.Lock()
-stop_requested = False
+DELAY = float(os.getenv('EDIT_DELAY', '0.4'))
+WORKERS = int(os.getenv('PROBE_WORKERS', '4'))
+INTERVAL = int(os.getenv('PROGRESS_INTERVAL', '8'))
+if not (
+    1 <= CHUNKS <= 8
+    and TIMEOUT >= 1
+    and math.isfinite(DELAY)
+    and DELAY >= 0
+    and 1 <= WORKERS <= 8
+    and INTERVAL >= 5
+):
+    raise ValueError(
+        'Check MAX_CHUNKS (1-8), PROBE_TIMEOUT (>=1), EDIT_DELAY (>=0), '
+        'PROBE_WORKERS (1-8) and PROGRESS_INTERVAL (>=5)'
+    )
+store = Store(DATA_DIR, CHANNEL_ID)
+app = Client(
+    'captionbot',
+    api_id=int(os.environ['API_ID']),
+    api_hash=os.environ['API_HASH'],
+    bot_token=os.environ['BOT_TOKEN'],
+    workdir=str(DATA_DIR),
+    max_concurrent_transmissions=WORKERS,
+    sleep_threshold=0,
+)
+admin = filters.private & filters.user(ADMINS)
+plain = {'parse_mode': ParseMode.DISABLED, 'disable_web_page_preview': True}
+active = None
+task = None
+HELP = """🎬 Channel caption editor
+/preview FIRST_ID LAST_ID — show up to 3 samples
+/apply FIRST_ID LAST_ID — scan and replace captions
+/status — latest saved progress and links
+/stop — pause safely
+/resume — continue after a pause or restart, or retry failed edits
+/status 5 and /resume 5 select task #5.
+Use inclusive message IDs, for example /preview 1 20."""
 
 
-def backup(message):
-    # Preserve original text and entity offsets for manual recovery.
-    entities = getattr(message, 'caption_entities', None) or []
-    import json
-    saved = json.dumps([{'type': str(e.type), 'offset': e.offset, 'length': e.length, 'url': getattr(e, 'url', None)} for e in entities], ensure_ascii=False)
-    db.execute('INSERT OR IGNORE INTO backups VALUES (?,?,?,?)', (message.chat.id, message.id, str(message.caption) if message.caption is not None else None, saved))
-    db.commit()
-
-
-async def process(client, request, first, last, apply):
-    global stop_requested
-    stop_requested = False
-    count = {'seen': 0, 'video': 0, 'edited': 0, 'unchanged': 0, 'failed': 0}
-    status = await request.reply_text('Starting scan...')
-    for start in range(first, last + 1, 100):
-        if stop_requested:
-            break
-        ids = list(range(start, min(start + 99, last) + 1))
-        try:
-            messages = await client.get_messages(CHANNEL_ID, ids)
-        except FloodWait as exc:
-            await asyncio.sleep(exc.value)
-            messages = await client.get_messages(CHANNEL_ID, ids)
-        except Exception:
-            LOG.exception('Could not read message batch %s-%s', ids[0], ids[-1])
-            count['failed'] += len(ids)
-            continue
-        for message in messages:
-            if stop_requested:
-                break
-            count['seen'] += 1
-            if not message or message.empty:
-                continue
-            media = message.video or message.document
-            if not media:
-                continue
-            mime = getattr(media, 'mime_type', '') or ''
-            name = getattr(media, 'file_name', '') or ''
-            if not message.video and not (mime.startswith('video/') or name.lower().endswith(('.mkv', '.mp4', '.avi', '.mov', '.webm', '.m4v', '.ts'))):
-                continue
-            count['video'] += 1
-            try:
-                data = await inspect_media(client, media, MAX_CHUNKS, TIMEOUT)
-                caption = make_caption(name, data)
-                if apply:
-                    backup(message)
-                    try:
-                        await message.edit_caption(caption, parse_mode=ParseMode.DISABLED, reply_markup=message.reply_markup)
-                        count['edited'] += 1
-                    except MessageNotModified:
-                        count['unchanged'] += 1
-                    except FloodWait as exc:
-                        await asyncio.sleep(exc.value)
-                        await message.edit_caption(caption, parse_mode=ParseMode.DISABLED, reply_markup=message.reply_markup)
-                        count['edited'] += 1
-                    await asyncio.sleep(DELAY)
-                else:
-                    if count['video'] <= 3:
-                        await request.reply_text(f'Message {message.id}\n\n{caption}', parse_mode=ParseMode.DISABLED)
-            except Exception:
-                count['failed'] += 1
-                LOG.exception('Failed on message %s', message.id)
-            if count['seen'] % 100 == 0:
-                try:
-                    await status.edit_text('Scanning... ' + str(count))
-                except Exception:
-                    LOG.warning('Could not update progress message')
-    await status.edit_text(('Stopped. ' if stop_requested else 'Finished. ') + str(count))
-
-
-@app.on_message(filters.private & filters.user(ADMINS) & filters.command(['preview', 'apply']))
-async def handle(client, message):
-    if len(message.command) != 3:
-        return await message.reply_text('Use /preview FIRST_ID LAST_ID or /apply FIRST_ID LAST_ID')
+async def update(status, editor):
     try:
-        first, last = map(int, message.command[1:])
-        if first < 1 or last < first:
-            raise ValueError()
-    except ValueError:
-        return await message.reply_text('Please provide a valid positive message ID range.')
-    if lock.locked():
-        return await message.reply_text('A scan is already running. Use /stop to stop it.')
-    async with lock:
-        await process(client, message, first, last, message.command[0].lower() == 'apply')
+        await status.edit_text(editor.status(), **plain)
+    except MessageNotModified:
+        pass
+    except FloodWait as exc:
+        editor.cooldown(exc.value)
+        return exc.value + 1
+    except Exception:
+        LOG.warning('Progress message unavailable. Use /status.', exc_info=True)
+    return 0
 
 
-@app.on_message(filters.private & filters.user(ADMINS) & filters.command('stop'))
-async def stop(client, message):
-    global stop_requested
-    stop_requested = True
-    await message.reply_text('Stopping after the current file.')
+async def report(status, editor):
+    pause = 0
+    while True:
+        await asyncio.sleep(max(INTERVAL, pause))
+        pause = await update(status, editor)
 
 
-@app.on_message(filters.private & filters.user(ADMINS) & filters.command('start'))
-async def start(client, message):
-    await message.reply_text('Use /preview FIRST_ID LAST_ID to inspect the first three proposed captions. Use /apply FIRST_ID LAST_ID to edit captions. Use /stop to stop after the current file.')
+async def execute(editor, request, job, preview):
+    global active
+    try:
+        if preview:
+            status = await request.reply_text('Finding up to 3 video files…')
+            try:
+                shown = await editor.preview(request, *preview)
+                await status.edit_text(f'Preview finished · {shown} samples · No channel edits')
+            except Paused:
+                await status.edit_text('Preview stopped.')
+            return
+        status = await request.reply_text(display(job), **plain)
+        reporter = asyncio.create_task(report(status, editor))
+        try:
+            await editor.run(job)
+        finally:
+            reporter.cancel()
+            await asyncio.gather(reporter, return_exceptions=True)
+        await update(status, editor)
+    except Exception as exc:
+        LOG.exception('Command failed')
+        if job and (saved := store.load(job.id)).state == 'running':
+            saved.state, saved.error = 'paused', type(exc).__name__
+            store.save(saved)
+        try:
+            await request.reply_text(f'{type(exc).__name__} · Check /status and bot logs.')
+        except Exception:
+            LOG.exception('Failed to send error notice')
+    finally:
+        active = None
+
+
+def number(args):
+    if not args:
+        return None
+    if len(args) != 1 or not 1 <= int(args[0]) < 2**63:
+        raise ValueError
+    return int(args[0])
+
+
+@app.on_message(admin & filters.command(['preview', 'apply', 'resume', 'status', 'stop', 'start']))
+async def handle(client, message):
+    global active, task
+    command, *args = message.command
+    command = command.lower()
+    if command == 'start':
+        return await message.reply_text(HELP, **plain)
+    if command == 'stop':
+        if not active:
+            return await message.reply_text('No task running. Check /status.')
+        active.stop.set()
+        return await message.reply_text('Stopping after the current operation. Check /status.')
+    if command in ('status', 'resume'):
+        try:
+            job = store.load(number(args))
+        except ValueError:
+            return await message.reply_text('Use /status or /resume with an optional task number.')
+        if not job:
+            return await message.reply_text('No matching task. Use /start for commands.')
+        if command == 'status':
+            if active and active.job and active.job.id == job.id:
+                return await message.reply_text(active.status(), **plain)
+            return await message.reply_text(display(job), **plain)
+    if active:
+        return await message.reply_text('A task is running. Use /status or /stop.')
+    preview = None
+    if command == 'resume':
+        if job.state == 'completed':
+            return await message.reply_text('Already completed. Check /status.')
+        store.resume(job)
+    else:
+        try:
+            first, last = map(int, args)
+            if not 1 <= first <= last < 2**31:
+                raise ValueError
+        except ValueError:
+            return await message.reply_text('Use /preview FIRST_ID LAST_ID or /apply FIRST_ID LAST_ID')
+        if command == 'preview':
+            preview, job = (first, last), None
+        else:
+            previous = store.load()
+            if (
+                previous
+                and previous.state == 'paused'
+                and (previous.first, previous.last) == (first, last)
+            ):
+                return await message.reply_text(f'This range is paused. Use /resume {previous.id}.')
+            job = store.create(first, last)
+    active = Editor(client, store, workers=WORKERS, delay=DELAY, chunks=CHUNKS, timeout=TIMEOUT)
+    task = asyncio.create_task(execute(active, message, job, preview))
+
+
+async def main():
+    async with app:
+        try:
+            await idle()
+        finally:
+            if active:
+                active.stop.set()
+                try:
+                    await asyncio.wait_for(task, 6)
+                except TimeoutError:
+                    LOG.info('Shutdown. Check /status on restart.')
 
 
 if __name__ == '__main__':
-    app.run()
+    app.run(main())

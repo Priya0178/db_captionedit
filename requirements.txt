@@ -1,2 +1,3 @@
 pyrofork==2.3.69
 python-dotenv==1.0.1
+tgcrypto-pyrofork==1.2.8
