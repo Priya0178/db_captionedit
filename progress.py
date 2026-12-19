@@ -36,6 +36,21 @@ class Job:
     state: str = 'running'
     error: str = ''
     wait_until: float = 0
+    retry_total: int = 0
+    retry_done: int = 0
+    retry_fixed: int = 0
+    retry_after: int = 0
+    retry_mid: int | None = None
+
+    @property
+    def issue_count(self):
+        return self.failed + self.skipped + self.filename_only + self.unavailable + self.other_docs
+
+    @property
+    def progress(self):
+        if self.retry_total:
+            return self.retry_done, self.retry_total
+        return (self.scanned, self.size) if self.scanning else (self.processed, self.total)
 
     @property
     def size(self):
@@ -62,7 +77,8 @@ class Job:
         return {
             **asdict(self),
             'updated': timestamp(),
-            'phase': 'scan' if self.scanning else 'edit',
+            'phase': 'retry' if self.retry_total else ('scan' if self.scanning else 'edit'),
+            'open_issues': self.issue_count,
             'start_link': self.link(self.first),
             'end_link': self.link(self.last),
             'scanned_to': scanned_to,
@@ -94,8 +110,25 @@ class Store:
             CREATE INDEX IF NOT EXISTS pending ON queue(job, mid) WHERE error IS NULL;
             CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, details TEXT);
             CREATE TABLE IF NOT EXISTS issues (
-                job INTEGER, mid INTEGER, reason TEXT, PRIMARY KEY(job, mid));
+                job INTEGER, mid INTEGER, reason TEXT, kind TEXT, uid TEXT, PRIMARY KEY(job, mid));
         """)
+        # Keep lists created by older deployments. Those rows only stored the reason.
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(issues)')}
+        if 'kind' not in columns:
+            with self.db:
+                self.db.execute('BEGIN')
+                self.db.execute('ALTER TABLE issues ADD COLUMN kind TEXT')
+                self.db.execute('ALTER TABLE issues ADD COLUMN uid TEXT')
+                self.db.execute("""
+                    UPDATE issues SET kind = CASE reason
+                        WHEN 'Unavailable during scan' THEN 'unavailable'
+                        WHEN 'Document not identified as video' THEN 'other_docs'
+                        WHEN 'Filename only (metadata unavailable)' THEN 'filename_only'
+                        WHEN 'Media changed after scan' THEN 'skipped'
+                        WHEN 'Media replaced during edit' THEN 'skipped'
+                        ELSE 'failed' END,
+                    uid = (SELECT uid FROM queue q WHERE q.job=issues.job AND q.mid=issues.mid)
+                """)
         job = self.load()
         if job:
             if job.state == 'running':
@@ -109,6 +142,13 @@ class Store:
             ORDER BY updated DESC LIMIT 1
         """,
             (self.channel, number, number),
+        ).fetchone()
+        return Job(**json.loads(row[0])) if row else None
+
+    def latest_created(self):
+        # Retrying an older task must not change the default issue list.
+        row = self.db.execute(
+            'SELECT data FROM jobs WHERE channel=? ORDER BY id DESC LIMIT 1', (self.channel,)
         ).fetchone()
         return Job(**json.loads(row[0])) if row else None
 
@@ -141,12 +181,12 @@ class Store:
                 [(job.id, mid, uid) for mid, uid in files],
             )
             self.db.executemany(
-                'INSERT INTO issues(job, mid, reason) VALUES (?,?,?)',
-                [(job.id, mid, 'Unavailable during scan') for mid in unavailable],
+                'INSERT INTO issues(job, mid, reason, kind) VALUES (?,?,?,?)',
+                [(job.id, mid, 'Unavailable during scan', 'unavailable') for mid in unavailable],
             )
             self.db.executemany(
-                'INSERT INTO issues(job, mid, reason) VALUES (?,?,?)',
-                [(job.id, mid, 'Document not identified as video') for mid in other_docs],
+                'INSERT INTO issues(job, mid, reason, kind) VALUES (?,?,?,?)',
+                [(job.id, mid, 'Document not identified as video', 'other_docs') for mid in other_docs],
             )
             job.other_docs += len(other_docs)
             job.unavailable += len(unavailable)
@@ -154,7 +194,31 @@ class Store:
             job.total += len(files)
             self.save(job)
 
+    def retry(self, job, mid=None):
+        if job.scanning or job.pending:
+            raise ValueError(f'Finish the original task with /resume {job.id} before retrying issues.')
+        count = self.db.execute(
+            'SELECT count(*) FROM issues WHERE job=? AND (? IS NULL OR mid=?)',
+            (job.id, mid, mid),
+        ).fetchone()[0]
+        if not count:
+            raise ValueError(f'No matching open issue in Task #{job.id}. Check /issues {job.id}.')
+        job.retry_total, job.retry_mid = count, mid
+        job.retry_done = job.retry_fixed = job.retry_after = 0
+        job.state, job.error = 'running', ''
+        self.save(job)
+
     def batch(self, job, limit):
+        if job.retry_total:
+            # Failed rows stay in the list. A persistent cursor visits each selection only once.
+            return self.db.execute(
+                """
+                SELECT mid, uid, NULL FROM issues
+                WHERE job=? AND mid>? AND (? IS NULL OR mid=?)
+                ORDER BY mid LIMIT ?
+                """,
+                (job.id, job.retry_after, job.retry_mid, job.retry_mid, limit),
+            ).fetchall()
         return self.db.execute(
             """
             SELECT mid, uid, target FROM queue
@@ -165,11 +229,10 @@ class Store:
 
     def resume(self, job):
         with self.db:
-            if not job.scanning and not job.pending and job.failed:
-                self.db.execute(
-                    'DELETE FROM issues WHERE job=? AND mid IN (SELECT mid FROM queue WHERE job=?)',
-                    (job.id, job.id),
-                )
+            if job.retry_total and job.retry_done == job.retry_total:
+                job.retry_total = job.retry_done = job.retry_fixed = job.retry_after = 0
+                job.retry_mid = None
+            if not job.retry_total and not job.scanning and not job.pending and job.failed:
                 self.db.execute('UPDATE queue SET error=NULL WHERE job=?', (job.id,))
                 job.failed = 0
             job.state, job.error = 'running', ''
@@ -189,39 +252,87 @@ class Store:
                 'UPDATE queue SET target=? WHERE job=? AND mid=?', (caption, job.id, message.id)
             )
 
+    def _retry_result(self, job, mid, outcome, error, filename_only):
+        """Replace one previous result without double-counting the same post."""
+        (kind,) = self.db.execute(
+            'SELECT kind FROM issues WHERE job=? AND mid=?', (job.id, mid)
+        ).fetchone()
+        job.retry_done += 1
+        job.retry_after = mid
+        if outcome in ('failed', 'skipped'):
+            self.db.execute('UPDATE issues SET reason=? WHERE job=? AND mid=?', (error, job.id, mid))
+            return False
+        if not filename_only:
+            job.retry_fixed += 1
+        if kind in ('unavailable', 'other_docs'):
+            job.total += 1  # This ID was outside the initial count of eligible videos.
+        if kind.startswith('filename_'):
+            if filename_only:
+                self.db.execute(
+                    "UPDATE issues SET reason='Filename only (metadata unavailable)' WHERE job=? AND mid=?",
+                    (job.id, mid),
+                )
+                return False
+            job.filename_only -= 1
+            if kind == 'filename_only':
+                # Legacy rows lack the original edited/unchanged split. Preserve that split.
+                self.db.execute('DELETE FROM issues WHERE job=? AND mid=?', (job.id, mid))
+                return False
+            kind = kind.removeprefix('filename_')
+        setattr(job, kind, getattr(job, kind) - 1)
+        return True
+
     def finish(self, job, mid, outcome, error=None, filename_only=False):
         with self.db:
-            if outcome == 'failed':
-                self.db.execute('UPDATE queue SET error=? WHERE job=? AND mid=?', (error, job.id, mid))
-            else:
-                self.db.execute('DELETE FROM queue WHERE job=? AND mid=?', (job.id, mid))
+            job.last_processed = mid
+            if outcome == 'edited':
+                job.last_edited = mid
+            if job.retry_total and not self._retry_result(job, mid, outcome, error, filename_only):
+                self.save(job)
+                return
             if filename_only:
                 job.filename_only += 1
                 error = 'Filename only (metadata unavailable)'
             if error:
-                self.db.execute('INSERT OR REPLACE INTO issues VALUES (?,?,?)', (job.id, mid, error))
+                kind = f'filename_{outcome}' if filename_only else outcome
+                self.db.execute(
+                    """
+                    INSERT OR REPLACE INTO issues(job,mid,reason,kind,uid)
+                    VALUES (?,?,?,?, (SELECT uid FROM queue WHERE job=? AND mid=?))
+                    """,
+                    (job.id, mid, error, kind, job.id, mid),
+                )
+            else:
+                self.db.execute('DELETE FROM issues WHERE job=? AND mid=?', (job.id, mid))
+            if outcome == 'failed':
+                self.db.execute('UPDATE queue SET error=? WHERE job=? AND mid=?', (error, job.id, mid))
+            else:
+                self.db.execute('DELETE FROM queue WHERE job=? AND mid=?', (job.id, mid))
             setattr(job, outcome, getattr(job, outcome) + 1)
-            job.last_processed = mid
-            if outcome == 'edited':
-                job.last_edited = mid
             self.save(job)
 
-    def issues(self, job, page=1):
+    def issues(self, job, page=1, *, compact=False):
+        count = self.db.execute('SELECT count(*) FROM issues WHERE job=?', (job.id,)).fetchone()[0]
         rows = self.db.execute(
             """
             SELECT mid, reason FROM issues WHERE job=?
-            ORDER BY CASE reason
-                WHEN 'Unavailable during scan' THEN 3
-                WHEN 'Document not identified as video' THEN 2
-                WHEN 'Filename only (metadata unavailable)' THEN 1
-                ELSE 0 END, mid
+            ORDER BY CASE kind
+                WHEN 'unavailable' THEN 3
+                WHEN 'other_docs' THEN 2
+                WHEN 'failed' THEN 0
+                WHEN 'skipped' THEN 0
+                ELSE 1 END, mid
             LIMIT 11 OFFSET ?
             """,
             (job.id, (page - 1) * 10),
         ).fetchall()
-        lines = [f'Task #{job.id} · Issues · Page {page}']
+        lines = []
+        if not compact:
+            lines.append(f'Task #{job.id} · {count:,} open issues · Page {page}')
+            if count:
+                lines.append(f'Retry all  /retry {job.id}')
         for mid, reason in rows[:10]:
-            lines.append(f'{reason}\n{job.link(mid)}')
+            lines.append(f'{reason}\n{job.link(mid)}\n/retry {job.id} {mid}')
         if len(rows) > 10:
             lines.append(f'Next  /issues {job.id} {page + 1}')
         if not rows:
@@ -239,7 +350,7 @@ class Store:
 
 def display(job, speed=0):
     scan = job.scanning
-    done, total = (job.scanned, job.size) if scan else (job.processed, job.total)
+    done, total = job.progress
     # Avoid displaying 100% while files are still pending.
     percent = (done * 1000 // total) / 10 if total else 100
     filled = 16 * done // total if total else 16
@@ -250,12 +361,22 @@ def display(job, speed=0):
         'completed': 'Completed',
         'errors': 'Finished with errors',
     }[job.state]
+    if job.retry_total:
+        status = {'running': 'Retrying issues', 'paused': 'Retry paused'}.get(
+            job.state, 'Retry finished'
+        )
     lines = [
         f'🎬 Task #{job.id} · {status}',
         f'{bar} {percent:.1f}%',
         f'IDs {job.first}–{job.last}  ·  Started {job.started[:16].replace("T", " ")} UTC',
     ]
-    if scan:
+    if job.retry_total:
+        lines += [
+            f'📁 Task files {job.total:,}  ·  Edited {job.edited:,}  ·  Failed {job.failed:,}',
+            f'🔄 Checked {done:,} / {total:,} issues',
+            f'✅ Resolved {job.retry_fixed:,}  ·  Still open in selection {done - job.retry_fixed:,}',
+        ]
+    elif scan:
         lines += [f'🔎 IDs checked  {done:,} / {total:,}', f'📁 Video files found  {job.total:,}']
     else:
         lines += [
@@ -269,8 +390,9 @@ def display(job, speed=0):
         lines.append(f'🔎 Unavailable IDs {job.unavailable:,}  ·  Other posts {other:,}')
     if job.filename_only:
         lines.append(f'📝 Filename only {job.filename_only:,} (included above)')
-    if job.failed or job.skipped or job.unavailable or job.filename_only or job.other_docs:
-        lines.append(f'View links  /issues {job.id}')
+    lines.append(f'📋 Open issues {job.issue_count:,}  ·  /issues {job.id}')
+    if job.issue_count and job.state in ('completed', 'errors'):
+        lines.append(f'Retry issues  /retry {job.id}')
     wait = int(job.wait_until - time.time())
     if wait > 0:
         lines.append(f'⏳ Telegram wait  {wait}s')

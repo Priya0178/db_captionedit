@@ -58,7 +58,9 @@ HELP = """🎬 Channel caption editor
 /preview FIRST_ID LAST_ID — show up to 3 samples
 /apply FIRST_ID LAST_ID — scan and replace captions
 /status — latest saved progress and links
-/issues [task] [page] — affected posts and reasons
+/issues [task] [page] — open issues for one task
+/retry TASK_ID — recheck all open issues for that task
+/retry TASK_ID MESSAGE_ID — recheck just that post
 /stop — pause safely
 /resume — continue after a pause or restart, or retry failed edits
 /status 5 and /resume 5 select task #5.
@@ -67,7 +69,11 @@ Use inclusive message IDs, for example /preview 1 20."""
 
 async def update(status, editor):
     try:
-        await status.edit_text(editor.status(), **plain)
+        text = editor.status()
+        job = editor.job
+        if job.state in ('completed', 'errors') and job.issue_count:
+            text += '\n\n' + editor.store.issues(job, compact=True)
+        await status.edit_text(text, **plain)
     except MessageNotModified:
         pass
     except FloodWait as exc:
@@ -126,7 +132,7 @@ def number(args):
 
 
 @app.on_message(
-    admin & filters.command(['preview', 'apply', 'resume', 'status', 'issues', 'stop', 'start'])
+    admin & filters.command(['preview', 'apply', 'resume', 'status', 'issues', 'retry', 'stop', 'start'])
 )
 async def handle(client, message):
     global active, task
@@ -146,7 +152,10 @@ async def handle(client, message):
                 if page > 2**31:
                     raise ValueError
                 args = args[:1]
-            job = store.load(number(args))
+            if command == 'issues' and not args:
+                job = active.job if active and active.job else store.latest_created()
+            else:
+                job = store.load(number(args))
         except ValueError:
             return await message.reply_text(
                 'Use /status [task], /resume [task] or /issues [task] [page].'
@@ -162,9 +171,24 @@ async def handle(client, message):
     if active:
         return await message.reply_text('A task is running. Use /status or /stop.')
     preview = None
-    if command == 'resume':
+    if command == 'retry':
+        try:
+            if len(args) not in (1, 2):
+                raise ValueError
+            task_id, mid = number(args[:1]), number(args[1:])
+        except ValueError:
+            return await message.reply_text('Use /retry TASK_ID or /retry TASK_ID MESSAGE_ID.')
+        job = store.load(task_id)
+        if not job:
+            return await message.reply_text('No matching task in this channel.')
+        try:
+            store.retry(job, mid)
+        except ValueError as exc:
+            return await message.reply_text(str(exc), **plain)
+    elif command == 'resume':
         if job.state == 'completed':
-            return await message.reply_text('Already completed. Check /status.')
+            hint = f' Use /retry {job.id} for open issues.' if job.issue_count else ''
+            return await message.reply_text(f'Already completed · Task #{job.id}.{hint}', **plain)
         store.resume(job)
     else:
         try:

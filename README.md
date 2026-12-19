@@ -52,7 +52,10 @@ The quality label uses the video height, including cached heights. It does not r
 | /preview 1 20 | Show up to three proposed captions. Stops after three samples. No channel edits or changes to the saved job. |
 | /apply 1 20 | Scan message IDs 1 through 20, then replace eligible captions. |
 | /status | Show the current or most recently updated job, even after a restart. |
-| /issues | Show up to 10 direct post links and reasons, with failed or skipped edits first. |
+| /issues | Show the running task’s issues or the newest created task’s list when idle. |
+| /issues 1 | Show Task #1 only. |
+| /retry 1 123 | Recheck just message 123 on Task #1’s open list. |
+| /retry 1 | Recheck all open issues for Task #1. |
 | /issues 5 2 | Show page 2 for task #5. |
 | /stop | Pause safely. An in-flight request may finish. |
 | /resume | Continue the latest job from its saved queue. If only failures remain, retry those files. |
@@ -61,6 +64,14 @@ The quality label uses the video height, including cached heights. It does not r
 
 For a large range, /apply 1 100000 means **message IDs**, inclusive. It may contain fewer than 100,000 files. The first progress bar counts IDs scanned in batches of 200 and shows videos found so far. Text, photos and missing messages do not inflate the video total. The second bar shows the exact number of candidate files, processed count, remaining queue, successful edits, unchanged captions, skipped files, failures and estimated time for the current phase. The estimate starts after progress is measured. One Telegram message is refreshed periodically.
 
+## Separate issue lists and retries
+
+Each /apply task has its own persistent issue list. At completion the bot shows the first 10 unresolved posts with their links, reasons and individual retry commands. Each page gives the command for the next page when available. A new task starts with an empty list, including when it covers the same range. Opening or retrying an older task leaves the other lists intact.
+
+For example, after Task #2 finishes, use /issues 1 to see Task #1. Use /retry 1 123 for one listed Telegram message ID, or /retry 1 for the entire list. The task number is required. A retry uses the original task ID and reads only its selected open IDs. It checks the current media, probes metadata again, and verifies the caption. A resolved post leaves that task’s list. A file that still has no metadata stays on the list. An individual retry can inspect a generic document using the same bounded prefix. It edits that document only when the probe confirms video metadata in a recognized video container. Unavailable posts and unsupported documents remain listed for review.
+
+Use /stop to pause a retry and /resume 1 to continue that retry after a restart. Finish the original scan and edit run before retrying issues. Bulk retry skips a replacement when the original media ID is known. Check the link before retrying an individual post because that command targets its current video. Previous issue records are upgraded in the same SQLite database. Keep the existing Docker volume.
+
 ## Checking missed captions
 
 The bot retries missing or empty IDs twice in smaller requests containing just those IDs. It verifies writes by reading the posts back from the channel in groups of up to 10, so progress can lag slightly. If the old caption remains, it retries the edit once and checks again. A different file or a new caption from another admin stops the automatic retry.
@@ -68,8 +79,8 @@ The bot retries missing or empty IDs twice in smaller requests containing just t
 - **Edited** means the expected caption and bold formatting were confirmed on the same media after sending an edit.
 - **Unchanged** means the requested bold caption was already present, or Telegram reported no change and a fresh read confirmed it.
 - **Failed** includes unconfirmed edits and files that became unavailable after scanning. Use /issues to check the reason. Once processing finishes, /resume retries failed files. Review any competing admin edits first.
-- **Skipped** means a scanned file changed or was replaced. Check the linked post before applying a new task to that ID.
-- **Unavailable IDs** includes deleted or inaccessible posts and IDs still missing during the initial scan. These are outside the file total. If a post exists, check access and use /apply with the same ID twice to rescan it.
+- **Skipped** means a scanned file changed or was replaced. Review the linked post before retrying its current video.
+- **Unavailable IDs** includes deleted or inaccessible posts and IDs still missing during the initial scan. These are outside the file total. If a post exists, check access and use the individual retry command shown in /issues.
 - **Other posts** includes text, photos and documents that were not identified as videos. Unrecognized documents are listed in /issues for review.
 - **Filename only** is a subset of edited and unchanged files where metadata was unavailable. It does not increase the processed count.
 

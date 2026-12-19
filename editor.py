@@ -25,6 +25,7 @@ VERIFY_BATCH = 10
 DETAILS_PREFIX = 'v2:'
 CAPTION_PREFIX = 'v5:'
 VIDEO_EXTENSIONS = ('.mkv', '.mp4', '.avi', '.mov', '.webm', '.m4v', '.ts')
+VIDEO_CONTAINERS = {'matroska', 'webm', 'mov', 'mp4', 'avi', 'mpeg', 'mpegts', 'flv', 'asf', 'ogg'}
 LOG = logging.getLogger(__name__)
 
 
@@ -158,11 +159,11 @@ class Editor:
             self.store.scanned(job, len(ids), files, unavailable, other_docs)
             await asyncio.sleep(0)
 
-    async def details(self, media):
+    async def details(self, media, *, refresh=False):
         key = f'{DETAILS_PREFIX}{self.chunks}:{media.file_unique_id}' if media.file_unique_id else None
         if key:
             cached = self.store.cached(key)
-            if cached is not None:
+            if cached is not None and not refresh:
                 return cached_quality(cached)
             if key in self.probing:
                 return await self.probing[key]
@@ -172,6 +173,8 @@ class Editor:
             details = caption_details(data)
             if key and details:
                 self.store.cache(key, details)
+            if not details and key and cached:
+                return cached_quality(cached)
             return details
 
         if not key:
@@ -182,10 +185,32 @@ class Editor:
         finally:
             self.probing.pop(key, None)
 
+    def edit_media(self, message):
+        if not message:
+            return None
+        # A single-post retry can inspect an otherwise unrecognized document.
+        if self.job.retry_mid == message.id and message.document:
+            return message.document
+        return video_of(message)
+
     async def prepare(self, message, uid, target):
-        media = video_of(message)
-        if not media or media.file_unique_id != uid:
-            return None  # Deleted or replaced after the scan.
+        media = self.edit_media(message)
+        if not media:
+            return None
+        if not video_of(message):
+            data = await self.call(inspect_media, self.client, media, self.chunks, self.timeout)
+            containers = ((data.get('format') or {}).get('format_name') or '').split(',')
+            details = caption_details(data)
+            if details and VIDEO_CONTAINERS.intersection(containers):
+                return format_caption(media.file_name, details)
+            return None
+        if self.job.retry_total:
+            # A named post explicitly targets its current video. Bulk retry respects known media IDs.
+            if self.job.retry_mid is None and uid and media.file_unique_id != uid:
+                return None
+            return format_caption(media.file_name, await self.details(media, refresh=True))
+        if media.file_unique_id != uid:
+            return None  # Replaced after the scan.
         if target and target.startswith(CAPTION_PREFIX):
             return target.removeprefix(CAPTION_PREFIX)
         return format_caption(media.file_name, await self.details(media))
@@ -197,6 +222,12 @@ class Editor:
             return
         if caption is None:
             edit.outcome, edit.reason = 'skipped', 'Media changed after scan'
+            if self.job.retry_total:
+                edit.reason = (
+                    'Media changed, review before individual retry'
+                    if video_of(message)
+                    else 'No eligible video found'
+                )
             return
         if matches(message, caption):
             edit.outcome = 'unchanged'
@@ -238,10 +269,10 @@ class Editor:
             retry = []
             for edit in pending:
                 current = posts.get(edit.mid)
-                media = video_of(current)
+                media = self.edit_media(current)
                 if current is None:
                     edit.outcome, edit.reason = 'failed', 'Could not verify edit'
-                elif not media or media.file_unique_id != video_of(edit.message).file_unique_id:
+                elif not media or media.file_unique_id != self.edit_media(edit.message).file_unique_id:
                     edit.outcome, edit.reason = 'skipped', 'Media replaced during edit'
                 elif matches(current, edit.caption):
                     edit.outcome = 'edited' if edit.outcome == 'sent' else 'unchanged'
@@ -259,7 +290,7 @@ class Editor:
 
         for edit in edits:
             filename_only = edit.outcome in ('edited', 'unchanged') and edit.caption == format_caption(
-                video_of(edit.message).file_name, ''
+                self.edit_media(edit.message).file_name, ''
             )
             self.store.finish(self.job, edit.mid, edit.outcome, edit.reason, filename_only)
 
@@ -306,11 +337,11 @@ class Editor:
 
     def start_phase(self):
         self.since = time.monotonic()
-        self.baseline = self.job.scanned if self.job.scanning else self.job.processed
+        self.baseline = self.job.progress[0]
 
     def status(self):
         job = self.job
-        count = job.scanned if job.scanning else job.processed
+        count = job.progress[0]
         elapsed = time.monotonic() - self.since
         return display(job, (count - self.baseline) / elapsed if elapsed > 0 else 0)
 
