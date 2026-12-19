@@ -68,7 +68,7 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
     async def test_scan_counts_only_video_and_tracks_real_edits(self):
         self.messages = {i: video(i) for i in (2, 4, 5, 6)}
         self.messages[4].document, self.messages[4].video = self.messages[4].video, None
-        self.messages[5].caption = '🎬720p ⏳None\n🔊None\n💬None'
+        self.messages[5].caption = '5.mkv\n🎬720p ⏳None\n🔊None\n💬None'
         self.messages[5].caption_entities = [bold_caption(self.messages[5].caption)]
         self.messages[6].edit_caption.side_effect = MessageNotModified()
         self.messages[7] = SimpleNamespace(id=7, empty=False, video=None, document=None)
@@ -229,7 +229,8 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preview_and_edit_apply_real_bold_even_when_text_matches(self):
         msg = self.messages[1] = video(1)
-        msg.caption = '🎬720p ⏳None\n🔊None\n💬None'
+        msg.video.file_name = '🎞️ <Film> & **demo**.mkv'
+        msg.caption = '🎞️ <Film> & **demo**.mkv\n🎬720p ⏳None\n🔊None\n💬None'
         msg.reply_markup = object()
         request = SimpleNamespace(reply_text=AsyncMock())
         await self.editor.preview(request, 1, 1)
@@ -256,7 +257,19 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
         self.store.cache('v1:4:1', '🎬 Resolution: 1280x720 (720p)')
         await self.editor.run(job)
         self.probe.assert_awaited_once()
-        self.assertEqual(msg.edit_caption.await_args.args[0], '🎬720p ⏳None\n🔊None\n💬None')
+        self.assertEqual(msg.edit_caption.await_args.args[0], '1.mkv\n🎬720p ⏳None\n🔊None\n💬None')
+
+    async def test_resume_reuses_cached_details_with_each_filename(self):
+        self.messages = {i: video(i, 'same') for i in (1, 2)}
+        job = self.store.create(1, 2)
+        await self.editor.scan(job)
+        details = '🎬720p ⏳1h2m3s\n🔊Hindi\n💬English'
+        self.store.cache('v2:4:same', details)
+        self.store.prepare(job, self.messages[1], 'v2:' + details)
+        await self.editor.run(job)
+        self.probe.assert_not_awaited()
+        for mid, msg in self.messages.items():
+            self.assertEqual(msg.edit_caption.await_args.args[0], f'{mid}.mkv\n{details}')
 
     async def test_bold_filename_fallback_is_literal(self):
         msg = self.messages[1] = video(1)

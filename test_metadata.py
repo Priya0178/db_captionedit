@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from pyrogram.errors import FloodWait
 
-from metadata import CHUNK, inspect_media, make_caption
+from metadata import CHUNK, format_caption, inspect_media, make_caption
 
 
 class MetadataTests(unittest.IsolatedAsyncioTestCase):
@@ -22,7 +22,7 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
             'format': {'duration': '5704.28'},
         }
         self.assertEqual(
-            make_caption('movie.mkv', data), '🎬480p ⏳1h35m4s\n🔊Hindi, English\n💬English'
+            make_caption('movie.mkv', data), 'movie.mkv\n🎬480p ⏳1h35m4s\n🔊Hindi, English\n💬English'
         )
 
     def test_missing_or_untagged_audio_does_not_inherit_subtitles(self):
@@ -34,7 +34,9 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
             [{'codec_type': 'audio', 'tags': {'language': 'und'}}],
         ):
             data = {'streams': [video, sub, *audio], 'format': {'duration': 'N/A'}}
-            self.assertEqual(make_caption('movie.mkv', data), '🎬480p ⏳1h35m4s\n🔊None\n💬English')
+            self.assertEqual(
+                make_caption('movie.mkv', data), 'movie.mkv\n🎬480p ⏳1h35m4s\n🔊None\n💬English'
+            )
 
     def test_missing_subtitles_and_short_duration(self):
         streams = [
@@ -42,9 +44,16 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
             {'codec_type': 'audio', 'tags': {'language': 'hi'}},
         ]
         data = {'streams': streams, 'format': {'duration': '65.2'}}
-        self.assertEqual(make_caption('movie.mkv', data), '🎬1080p ⏳1m5s\n🔊Hindi\n💬None')
+        self.assertEqual(make_caption('movie.mkv', data), 'movie.mkv\n🎬1080p ⏳1m5s\n🔊Hindi\n💬None')
         data['format']['duration'] = '4'
-        self.assertEqual(make_caption('movie.mkv', data), '🎬1080p ⏳4s\n🔊Hindi\n💬None')
+        self.assertEqual(make_caption('movie.mkv', data), 'movie.mkv\n🎬1080p ⏳4s\n🔊Hindi\n💬None')
+
+    def test_long_name_keeps_metadata_and_missing_name_keeps_layout(self):
+        details = '🎬720p ⏳3s\n🔊Hindi\n💬None'
+        caption = format_caption('x' * 2000, details)
+        self.assertEqual(len(caption), 1024)
+        self.assertTrue(caption.endswith('\n' + details))
+        self.assertEqual(format_caption(None, details), details)
 
     def test_unavailable_metadata_preserves_filename(self):
         for data in ({}, {'streams': [{'codec_type': 'video'}]}, {'streams': [{'codec_type': 'audio'}]}):

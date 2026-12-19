@@ -19,8 +19,9 @@ from metadata import caption_details, format_caption, inspect_media
 from progress import display
 
 BATCH = 200
-# Cached text and queued targets from the old layout lack subtitle information.
-CAPTION_PREFIX = 'v2:'
+# Reuse metadata across filenames, but rebuild older queued captions without a filename.
+DETAILS_PREFIX = 'v2:'
+CAPTION_PREFIX = 'v3:'
 VIDEO_EXTENSIONS = ('.mkv', '.mp4', '.avi', '.mov', '.webm', '.m4v', '.ts')
 LOG = logging.getLogger(__name__)
 
@@ -118,7 +119,7 @@ class Editor:
             await asyncio.sleep(0)
 
     async def details(self, media):
-        key = f'{CAPTION_PREFIX}{self.chunks}:{media.file_unique_id}' if media.file_unique_id else None
+        key = f'{DETAILS_PREFIX}{self.chunks}:{media.file_unique_id}' if media.file_unique_id else None
         if key:
             cached = self.store.cached(key)
             if cached is not None:
