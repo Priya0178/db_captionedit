@@ -4,10 +4,10 @@ Edit captions for existing videos and video documents in one Telegram channel. O
 
 ## Update an existing VPS
 
-Use the same checkout, Compose project name and volume as before. If the old bot is busy, use /stop first and note its position. Jobs created before this update have no saved checkpoint.
+Use the same checkout, Compose project name and volume as before. If a job is running, use /stop and wait for /status to show Paused. Existing job checkpoints and original backups are preserved.
 
 1. Run `git pull --ff-only`.
-2. In your existing .env, replace EDIT_DELAY=1 with the settings below. Keep your credentials and DATA_DIR unchanged. The example file does not override your .env.
+2. The caption update needs no .env changes. The optional speed settings below are useful for older deployments with EDIT_DELAY=1.
 3. Run `docker compose up -d --build`. Check startup with `docker compose logs --tail=50 bot`.
 4. Test a short range before a large job. The existing backups table and Docker volume are reused.
 
@@ -20,6 +20,18 @@ PROGRESS_INTERVAL=8
 ## First installation
 
 Copy .env.example to .env. Set API_ID, API_HASH, BOT_TOKEN, the full numeric CHANNEL_ID beginning with -100 and one or more space-separated numeric user IDs in ADMINS. Keep the file private. Add the bot as a channel admin with permission to edit messages. Use one running bot instance per data volume. Start with `docker compose up -d --build` and send /start in the bot's private chat.
+
+## Caption layout
+
+With video metadata, the preview and channel post use the same bold caption.
+
+**🎬480p ⏳1h35m4s**  
+**🔊Hindi, English**  
+**💬English**
+
+The second line lists distinct tagged audio languages. The third lists embedded subtitle languages. Each uses `None` when no language is available, including untagged tracks. Missing height or duration also appears as `None`. If the probe finds no usable video metadata, only the bold filename is shown. The bot leaves the actual filename unchanged.
+
+Preview a small range with `/preview 1 20`. After the update, `/resume` continues pending files with the new layout. To change previously processed messages, run `/apply` again for those IDs. Old cached captions are ignored, so the first pass may read the media prefix again for subtitle information.
 
 ## Commands
 
@@ -51,7 +63,7 @@ SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, m
 - EDIT_DELAY (seconds, default 0.4) is the minimum interval between starting successive caption edits. Edits are sent in order. Network latency, server resources and Telegram limits affect throughput. Increase the interval if you see frequent waits.
 - PROGRESS_INTERVAL (seconds, minimum 5, default 8) controls live updates. Saving progress does not wait for the next Telegram update.
 - MAX_CHUNKS (1–8, default 4) caps the prefix read in memory, in MiB. The bot requests fewer bytes than the known file size and skips probing files at or below 1 MiB or with unknown size. PROBE_TIMEOUT defaults to 20 seconds. Successful details are cached by file unique ID and chunk limit. No media files are stored on the VPS.
-- The caption includes filename, available resolution, duration, audio track count and language tags. Missing metadata or a failed probe can produce a filename-only caption. The bot cannot infer untagged languages. Identical captions are skipped.
+- The bot skips an identical caption when its full text is already bold. Matching plain text is updated to bold.
 
 **Applying changes replaces existing captions and formatting.** The first original caption and basic entity offsets are backed up before sending an edit. Restoration is manual and some formatting may require extra work. Protect the volume. This bot does not update MongoDB, re-index a filter bot or automatically process new posts.
 

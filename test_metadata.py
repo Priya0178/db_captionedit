@@ -7,20 +7,49 @@ from metadata import CHUNK, inspect_media, make_caption
 
 
 class MetadataTests(unittest.IsolatedAsyncioTestCase):
-    def test_caption_languages_unknown_and_duration(self):
+    def test_exact_caption_and_separate_language_lists(self):
         data = {
             'streams': [
-                {'codec_type': 'video', 'width': 1920, 'height': 1080},
+                {'codec_type': 'video', 'height': 100, 'disposition': {'attached_pic': 1}},
+                {'codec_type': 'video', 'width': 854, 'height': 480},
                 {'codec_type': 'audio', 'tags': {'language': 'hin'}},
+                {'codec_type': 'audio', 'tags': {'language': 'eng'}},
+                {'codec_type': 'audio', 'tags': {'language': 'HI-in'}},
                 {'codec_type': 'audio', 'tags': {'language': 'und'}},
+                {'codec_type': 'subtitle', 'tags': {'language': 'en'}},
+                {'codec_type': 'subtitle', 'tags': {'language': 'ENG'}},
             ],
-            'format': {'duration': '3661'},
+            'format': {'duration': '5704.28'},
         }
-        result = make_caption('movie.mkv', data)
-        for expected in ('1080p', '01:01:01', 'Hindi', 'Untagged audio tracks: 1'):
-            self.assertIn(expected, result)
-        self.assertEqual(make_caption('movie.mkv', {}), 'movie.mkv')
-        self.assertLessEqual(len(make_caption('x' * 2000, data)), 1024)
+        self.assertEqual(
+            make_caption('movie.mkv', data), '🎬480p ⏳1h35m4s\n🔊Hindi, English\n💬English'
+        )
+
+    def test_missing_or_untagged_audio_does_not_inherit_subtitles(self):
+        video = {'codec_type': 'video', 'height': 480, 'duration': 5704}
+        sub = {'codec_type': 'subtitle', 'tags': {'language': 'eng'}}
+        for audio in (
+            [],
+            [{'codec_type': 'audio'}],
+            [{'codec_type': 'audio', 'tags': {'language': 'und'}}],
+        ):
+            data = {'streams': [video, sub, *audio], 'format': {'duration': 'N/A'}}
+            self.assertEqual(make_caption('movie.mkv', data), '🎬480p ⏳1h35m4s\n🔊None\n💬English')
+
+    def test_missing_subtitles_and_short_duration(self):
+        streams = [
+            {'codec_type': 'video', 'height': 1080},
+            {'codec_type': 'audio', 'tags': {'language': 'hi'}},
+        ]
+        data = {'streams': streams, 'format': {'duration': '65.2'}}
+        self.assertEqual(make_caption('movie.mkv', data), '🎬1080p ⏳1m5s\n🔊Hindi\n💬None')
+        data['format']['duration'] = '4'
+        self.assertEqual(make_caption('movie.mkv', data), '🎬1080p ⏳4s\n🔊Hindi\n💬None')
+
+    def test_unavailable_metadata_preserves_filename(self):
+        for data in ({}, {'streams': [{'codec_type': 'video'}]}, {'streams': [{'codec_type': 'audio'}]}):
+            self.assertEqual(make_caption('movie.mkv', data), 'movie.mkv')
+        self.assertLessEqual(len(make_caption('x' * 2000, {})), 1024)
 
     async def test_flood_wait_never_becomes_filename_fallback(self):
         class Client:

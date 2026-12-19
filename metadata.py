@@ -9,22 +9,66 @@ from pyrogram.errors import FloodWait
 
 CHUNK = 1024 * 1024
 LANGUAGES = {
-    'hin': 'Hindi',
-    'eng': 'English',
-    'tam': 'Tamil',
-    'tel': 'Telugu',
-    'mal': 'Malayalam',
-    'kan': 'Kannada',
-    'spa': 'Spanish',
-    'fra': 'French',
-    'jpn': 'Japanese',
-    'kor': 'Korean',
-    'ben': 'Bengali',
-    'mar': 'Marathi',
-    'pan': 'Punjabi',
-    'urd': 'Urdu',
-    'por': 'Portuguese',
+    code: name
+    for name, codes in {
+        'Hindi': 'hin hi',
+        'English': 'eng en',
+        'Tamil': 'tam ta',
+        'Telugu': 'tel te',
+        'Malayalam': 'mal ml',
+        'Kannada': 'kan kn',
+        'Spanish': 'spa es',
+        'French': 'fra fre fr',
+        'Japanese': 'jpn ja',
+        'Korean': 'kor ko',
+        'Bengali': 'ben bn',
+        'Marathi': 'mar mr',
+        'Punjabi': 'pan pa',
+        'Urdu': 'urd ur',
+        'Portuguese': 'por pt',
+        'Gujarati': 'guj gu',
+        'Chinese': 'zho chi zh',
+        'German': 'deu ger de',
+        'Arabic': 'ara ar',
+        'Russian': 'rus ru',
+        'Italian': 'ita it',
+        'Thai': 'tha th',
+        'Indonesian': 'ind id',
+    }.items()
+    for code in codes.split()
 }
+
+
+def languages(streams, kind):
+    """Use only the requested stream type, preserving first occurrence order."""
+    names = []
+    for stream in streams:
+        if stream.get('codec_type') != kind:
+            continue
+        tags = stream.get('tags') or {}
+        raw = str(tags.get('language') or tags.get('LANGUAGE') or '').strip().lower()
+        code = re.split('[-_]', raw, maxsplit=1)[0]
+        if code in {'und', 'zxx', 'mul', 'mis'} or not re.fullmatch(r'[a-z]{2,3}', code):
+            continue
+        name = LANGUAGES.get(code, code)
+        if name not in names:
+            names.append(name)
+    return ', '.join(names) or 'None'
+
+
+def duration_text(*values):
+    for value in values:
+        try:
+            seconds = int(float(value))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if seconds > 0:
+            hours, remainder = divmod(seconds, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            h = f'{hours}h' if hours else ''
+            m = f'{minutes}m' if hours or minutes else ''
+            return f'{h}{m}{seconds}s'
+    return 'None'
 
 
 def caption_details(data):
@@ -39,42 +83,19 @@ def caption_details(data):
     )
     if not video:
         return ''
-    details = []
-    width, height = video.get('width'), video.get('height')
-    if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
-        details.append(f'🎬 Resolution: {width}x{height} ({height}p)')
-    try:
-        duration = int(float((data.get('format') or {}).get('duration') or video.get('duration') or 0))
-        if duration > 0:
-            details.append(
-                f'⏱ Duration: {duration // 3600:02}:{duration // 60 % 60:02}:{duration % 60:02}'
-            )
-    except (ValueError, TypeError, OverflowError):
-        pass
-    tracks = [s for s in streams if s.get('codec_type') == 'audio']
-    if tracks:
-        details.append(f'🔊 Audio tracks: {len(tracks)}')
-        tags = []
-        unknown = 0
-        for track in tracks:
-            code = str((track.get('tags') or {}).get('language') or '').strip().lower()
-            if not re.fullmatch(r'[a-z]{2,3}', code) or code == 'und':
-                unknown += 1
-            else:
-                language = LANGUAGES.get(code, code)
-                if language not in tags:
-                    tags.append(language)
-        if tags:
-            details.append('🌐 Languages: ' + ', '.join(tags))
-        if unknown:
-            details.append(f'❔ Untagged audio tracks: {unknown}')
-    return '\n'.join(details)
+    height = video.get('height')
+    quality = f'{height}p' if isinstance(height, int) and height > 0 else 'None'
+    duration = duration_text((data.get('format') or {}).get('duration'), video.get('duration'))
+    audio = languages(streams, 'audio')
+    subtitles = languages(streams, 'subtitle')
+    if quality == duration == audio == subtitles == 'None':
+        return ''
+    return f'🎬{quality} ⏳{duration}\n🔊{audio}\n💬{subtitles}'
 
 
 def format_caption(name, details):
-    name = (name or 'File').strip() or 'File'
-    suffix = ('\n\n' + details)[:1023] if details else ''
-    return name[: 1024 - len(suffix)] + suffix
+    text = details or (name or '').strip() or 'File'
+    return text[:1024]
 
 
 def make_caption(name, data):

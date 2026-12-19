@@ -6,9 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from pyrogram.enums import MessageEntityType
 from pyrogram.errors import BadRequest, FloodWait, MessageNotModified
 
-from editor import Editor
+from editor import CAPTION_PREFIX, Editor, bold_caption
 from progress import Store, display
 
 CHANNEL = -1001234567890
@@ -67,7 +68,8 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
     async def test_scan_counts_only_video_and_tracks_real_edits(self):
         self.messages = {i: video(i) for i in (2, 4, 5, 6)}
         self.messages[4].document, self.messages[4].video = self.messages[4].video, None
-        self.messages[5].caption = '5.mkv\n\n🎬 Resolution: 1280x720 (720p)'
+        self.messages[5].caption = '🎬720p ⏳None\n🔊None\n💬None'
+        self.messages[5].caption_entities = [bold_caption(self.messages[5].caption)]
         self.messages[6].edit_caption.side_effect = MessageNotModified()
         self.messages[7] = SimpleNamespace(id=7, empty=False, video=None, document=None)
         self.messages[8] = SimpleNamespace(id=8, empty=True)
@@ -119,8 +121,9 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
         msg = self.messages[5] = video(5)
         job = self.store.create(5, 5)
         self.store.scanned(job, 1, [(5, '5')])
-        self.store.prepare(job, msg, 'new')
+        self.store.prepare(job, msg, CAPTION_PREFIX + 'new')
         msg.caption = 'new'
+        msg.caption_entities = [bold_caption(msg.caption)]
         self.store.db.close()
         self.reopen()
         job = self.store.load()
@@ -223,3 +226,45 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(clock.return_value, 132)
         self.assertEqual((job.edited, job.failed, job.pending), (1, 0, 0))
         self.assertEqual(msg.edit_caption.await_count, 3)
+
+    async def test_preview_and_edit_apply_real_bold_even_when_text_matches(self):
+        msg = self.messages[1] = video(1)
+        msg.caption = '🎬720p ⏳None\n🔊None\n💬None'
+        msg.reply_markup = object()
+        request = SimpleNamespace(reply_text=AsyncMock())
+        await self.editor.preview(request, 1, 1)
+        preview = request.reply_text.await_args
+        self.assertEqual(preview.args[0], 'Message 1\n\n' + msg.caption)
+        (entity,) = preview.kwargs['entities']
+        self.assertEqual(entity.type, MessageEntityType.BOLD)
+        self.assertEqual(entity.offset, len('Message 1\n\n'))
+        expected_length = len(msg.caption.encode('utf-16-le')) // 2
+        self.assertEqual(entity.length, expected_length)
+        await self.editor.run(self.store.create(1, 1))
+        edit = msg.edit_caption.await_args
+        self.assertEqual(edit.args[0], msg.caption)
+        self.assertIs(edit.kwargs['reply_markup'], msg.reply_markup)
+        (entity,) = edit.kwargs['caption_entities']
+        self.assertEqual(entity.type, MessageEntityType.BOLD)
+        self.assertEqual((entity.offset, entity.length), (0, expected_length))
+
+    async def test_old_cache_and_pending_target_are_rebuilt(self):
+        msg = self.messages[1] = video(1)
+        job = self.store.create(1, 1)
+        self.store.scanned(job, 1, [(1, '1')])
+        self.store.prepare(job, msg, '1.mkv\n\n🎬 Resolution: 1280x720 (720p)')
+        self.store.cache('v1:4:1', '🎬 Resolution: 1280x720 (720p)')
+        await self.editor.run(job)
+        self.probe.assert_awaited_once()
+        self.assertEqual(msg.edit_caption.await_args.args[0], '🎬720p ⏳None\n🔊None\n💬None')
+
+    async def test_bold_filename_fallback_is_literal(self):
+        msg = self.messages[1] = video(1)
+        msg.video.file_name = '🎬 <Clip> & **demo**.mkv'
+        self.probe.return_value = {}
+        await self.editor.run(self.store.create(1, 1))
+        edit = msg.edit_caption.await_args
+        self.assertEqual(edit.args[0], msg.video.file_name)
+        (entity,) = edit.kwargs['caption_entities']
+        self.assertEqual(entity.type, MessageEntityType.BOLD)
+        self.assertEqual(entity.length, len(msg.video.file_name.encode('utf-16-le')) // 2)

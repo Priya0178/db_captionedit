@@ -5,7 +5,7 @@ import logging
 import time
 from collections import deque
 
-from pyrogram.enums import ParseMode
+from pyrogram.enums import MessageEntityType, ParseMode
 from pyrogram.errors import (
     BadRequest,
     ChannelPrivate,
@@ -13,13 +13,25 @@ from pyrogram.errors import (
     FloodWait,
     MessageNotModified,
 )
+from pyrogram.types import MessageEntity
 
 from metadata import caption_details, format_caption, inspect_media
 from progress import display
 
 BATCH = 200
+# Cached text and queued targets from the old layout lack subtitle information.
+CAPTION_PREFIX = 'v2:'
 VIDEO_EXTENSIONS = ('.mkv', '.mp4', '.avi', '.mov', '.webm', '.m4v', '.ts')
 LOG = logging.getLogger(__name__)
+
+
+def bold_caption(text, prefix=''):
+    # Telegram entity offsets and lengths count UTF-16 units, including both halves of emoji.
+    return MessageEntity(
+        type=MessageEntityType.BOLD,
+        offset=len(prefix.encode('utf-16-le')) // 2,
+        length=len(text.encode('utf-16-le')) // 2,
+    )
 
 
 def video_of(message):
@@ -106,7 +118,7 @@ class Editor:
             await asyncio.sleep(0)
 
     async def details(self, media):
-        key = f'v1:{self.chunks}:{media.file_unique_id}' if media.file_unique_id else None
+        key = f'{CAPTION_PREFIX}{self.chunks}:{media.file_unique_id}' if media.file_unique_id else None
         if key:
             cached = self.store.cached(key)
             if cached is not None:
@@ -133,22 +145,29 @@ class Editor:
         media = video_of(message)
         if not media or media.file_unique_id != uid:
             return None  # Deleted or replaced after the scan.
-        if target is not None:
-            return target  # A previous send may have succeeded just before shutdown.
+        if target and target.startswith(CAPTION_PREFIX):
+            return target.removeprefix(CAPTION_PREFIX)
         return format_caption(media.file_name, await self.details(media))
 
     async def edit(self, message, caption):
         if caption is None:
             return 'skipped'
-        if (message.caption or '') == caption:
+        bold = bold_caption(caption)
+        if message.caption == caption and any(
+            e.type == bold.type and e.offset == 0 and e.length == bold.length
+            for e in message.caption_entities or []
+        ):
             return 'unchanged'
         await self.wait(self.next_edit - time.monotonic())
-        self.store.prepare(self.job, message, caption)
+        self.store.prepare(self.job, message, CAPTION_PREFIX + caption)
 
         async def send():
             self.next_edit = time.monotonic() + self.delay
             return await message.edit_caption(
-                caption, parse_mode=ParseMode.DISABLED, reply_markup=message.reply_markup
+                caption,
+                parse_mode=ParseMode.DISABLED,
+                caption_entities=[bold],
+                reply_markup=message.reply_markup,
             )
 
         try:
@@ -235,8 +254,12 @@ class Editor:
                 if media := video_of(messages.get(mid)):
                     self.check_stop()
                     caption = format_caption(media.file_name, await self.details(media))
+                    prefix = f'Message {mid}\n\n'
                     await self.call(
-                        request.reply_text, f'Message {mid}\n\n{caption}', parse_mode=ParseMode.DISABLED
+                        request.reply_text,
+                        prefix + caption,
+                        parse_mode=ParseMode.DISABLED,
+                        entities=[bold_caption(caption, prefix)],
                     )
                     shown += 1
                     if shown == 3:
