@@ -455,3 +455,167 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(s['edited'] for s in job.bots.values()), 38)
         self.assertTrue(all(s['checked'] for s in job.bots.values()))
         self.assertEqual((job.pending, job.issue_count), (0, 0))
+
+    async def test_scan_uses_five_concurrent_disjoint_batches_and_short_tail(self):
+        barrier = asyncio.Barrier(5)
+        for slot in self.fleet.accounts:
+            client = slot.client
+
+            async def read(*args, client=client, fetch=client.get_messages, **kwargs):
+                if not client.reads:
+                    await barrier.wait()
+                return await fetch(*args, **kwargs)
+
+            client.get_messages = read
+        job = self.store.create(51, 1087)
+        await asyncio.wait_for(self.editor.scan(job), 3)
+        reads = [s.client.reads for s in self.fleet.accounts]
+        self.assertEqual([len(r[0]) for r in reads], [200] * 5)
+        self.assertEqual(len(reads[0][1]), 37)
+        self.assertEqual(
+            sorted(i for group in reads for batch in group for i in batch), list(range(51, 1088))
+        )
+        self.assertEqual((job.scanned, job.total, job.issue_count), (1037, 1037, 0))
+        self.assertFalse(self.channel.probes or self.channel.edits)
+
+    async def test_scan_packs_gaps_from_multiple_workers_into_two_targeted_retries(self):
+        gaps = {1, 210, 411, 605, 805}
+        seen = Counter()
+        for slot in self.fleet.accounts:
+            client = slot.client
+
+            async def partial(channel, ids, replies, fetch=client.get_messages):
+                posts = await fetch(channel, ids, replies)
+                seen.update(ids)
+                return [
+                    p
+                    for p in posts
+                    if p.id not in gaps or (p.id != 805 and seen[p.id] >= (3 if p.id == 605 else 2))
+                ]
+
+            client.get_messages = partial
+        job = self.store.create(1, 1000)
+        await self.editor.scan(job)
+        reads = [batch for s in self.fleet.accounts for batch in s.client.reads]
+        self.assertEqual(len(reads), 7)
+        self.assertIn(tuple(sorted(gaps)), reads)
+        self.assertIn((605, 805), reads)
+        self.assertTrue(all(seen[i] == 1 for i in range(1, 1001) if i not in gaps))
+        self.assertEqual((job.total, job.unavailable, job.issue_count), (999, 1, 1))
+        self.assertIn(job.link(805), self.store.issues(job))
+        self.assertEqual(
+            [r[0] for r in self.store.batch(job, 1000)], [i for i in range(1, 1001) if i != 805]
+        )
+
+    async def test_large_missing_ranges_stay_bounded(self):
+        for slot in self.fleet.accounts:
+            client = slot.client
+
+            async def sparse(channel, ids, replies, fetch=client.get_messages):
+                posts = await fetch(channel, ids, replies)
+                return [p for p in posts if p.id % 3 == 0]
+
+            client.get_messages = sparse
+        job = self.store.create(1, 1000)
+        await self.editor.scan(job)
+        calls = [batch for s in self.fleet.accounts for batch in s.client.reads]
+        self.assertTrue(all(0 < len(batch) <= 200 for batch in calls))
+        seen = Counter(mid for batch in calls for mid in batch)
+        self.assertTrue(all(seen[i] == (3 if i % 3 else 1) for i in range(1, 1001)))
+        self.assertEqual((job.total, job.unavailable, job.issue_count), (333, 667, 667))
+
+    async def test_scan_worker_loses_access_and_main_recovers_its_range(self):
+        self.fleet.accounts[1].client.get_messages = AsyncMock(side_effect=ChatAdminRequired)
+        job = self.store.create(1, 26)
+        with patch('fleet.BATCH', 3), self.assertLogs('fleet', level='WARNING'):
+            await self.editor.run(job)
+        self.assertIn((4, 5, 6), self.fleet.main.client.reads)
+        self.assertEqual(job.bots['101']['error'], 'ChatAdminRequired')
+        self.assertEqual((job.state, job.scanned, job.issue_count), ('completed', 26, 0))
+        self.assertEqual(sum(s['scanned'] for s in job.bots.values()), 26)
+        self.assertEqual(job.bots['101']['scanned'], 0)
+        self.assertEqual(self.channel.edits, Counter(range(1, 27)))
+
+    async def test_scan_main_failure_resumes_before_the_incomplete_window(self):
+        fetch = self.fleet.main.client.get_messages
+
+        async def fail(channel, ids, replies):
+            if ids[0] == 11:
+                raise ChatAdminRequired
+            return await fetch(channel, ids, replies)
+
+        self.fleet.main.client.get_messages = fail
+        job = self.store.create(1, 24)
+        with patch('fleet.BATCH', 2), self.assertLogs('editor', level='ERROR'):
+            await self.editor.run(job)
+        self.assertEqual(self.store.load().state, 'paused')
+        self.assertEqual(json.loads(self.store.path.read_text())['scanned_to'], 10)
+        self.assertIn('IDs scanned', self.editor.status())
+        self.assertTrue(all(s['scanned'] == 2 for s in self.store.load().bots.values()))
+        self.assertEqual([r[0] for r in self.store.batch(job, 100)], list(range(1, 11)))
+        self.assertFalse(self.channel.edits)
+        await self.reopen()
+        saved = self.store.load()
+        self.store.resume(saved)
+        await self.editor.run(saved)
+        self.assertEqual(self.fleet.main.client.reads[0][0], 11)
+        self.assertEqual((saved.state, saved.scanned, saved.issue_count), ('completed', 24, 0))
+        self.assertEqual(sum(s['scanned'] for s in saved.bots.values()), 24)
+        self.assertEqual(self.channel.edits, Counter(range(1, 25)))
+
+    async def test_stop_during_flood_never_checkpoints_past_a_gap(self):
+        self.fleet.accounts[2].client.get_messages = AsyncMock(side_effect=FloodWait(60))
+        job = self.store.create(1, 20)
+        with patch('fleet.BATCH', 2):
+            run = asyncio.create_task(self.editor.run(job))
+            try:
+                async with asyncio.timeout(3):
+                    while self.store.wait_for_bot(102) <= time.time():
+                        await asyncio.sleep(0.005)
+                self.assertIn('FloodWait', self.editor.status())
+            finally:
+                self.editor.stop.set()
+                await asyncio.wait_for(run, 2)
+        self.assertEqual((job.state, job.scanned, job.issue_count), ('paused', 0, 0))
+        self.assertFalse(self.store.batch(job, 1))
+        await self.reopen()
+        saved = self.store.load()
+        self.store.resume(saved)
+        with patch('fleet.BATCH', 2):
+            await self.editor.run(saved)
+        self.assertFalse(self.fleet.accounts[2].client.reads)
+        self.assertEqual((saved.state, saved.scanned, saved.issue_count), ('completed', 20, 0))
+        self.assertEqual(self.channel.edits, Counter(range(1, 21)))
+
+    async def test_bots_sample_overlaps_fresh_access_check_and_ignores_revoked_session(self):
+        client = self.fleet.accounts[2].client
+        barrier = asyncio.Barrier(2)
+        member, read = client.get_chat_member, client.get_messages
+
+        async def permission(*args, **kwargs):
+            await barrier.wait()
+            return await member(*args, **kwargs)
+
+        async def sample(*args, **kwargs):
+            await barrier.wait()
+            return await read(*args, **kwargs)
+
+        client.get_chat_member, client.get_messages = permission, sample
+        client.allowed = False
+        report = await asyncio.wait_for(self.fleet.check(9), 3)
+        self.assertIn('4/5 ready', report)
+        self.assertIn('4/5 matched', report)
+        self.assertIn('Needs Edit Messages', report)
+        self.assertFalse(self.channel.edits or self.channel.probes)
+
+    async def test_bots_sample_honors_longer_of_two_simultaneous_flood_waits(self):
+        client = self.fleet.accounts[1].client
+        client.get_chat_member = AsyncMock(side_effect=FloodWait(5))
+        client.get_messages = AsyncMock(side_effect=FloodWait(60))
+        started = time.time()
+        report = await self.fleet.check(123)
+        self.assertIn('4/5 matched', report)
+        self.assertGreaterEqual(self.store.wait_for_bot(101), started + 60)
+        await self.fleet.check(123)
+        client.get_messages.assert_awaited_once()
+        client.get_chat_member.assert_awaited_once()

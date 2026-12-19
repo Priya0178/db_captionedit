@@ -437,12 +437,19 @@ def display(job, speed=0):
             f'⚡ {speed:.2f} {"IDs" if scan else "files"}/s  ·  ETA {seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}'
         )
     if job.bots:
-        lines.append('🤖 Bots · checked · edited · files/s · FloodWait')
+        lines.append(
+            '🤖 Bots · IDs scanned · FloodWait'
+            if scan
+            else '🤖 Bots · checked · edited · files/s · FloodWait'
+        )
         for stats in job.bots.values():
             wait = max(0, int(stats['until'] - time.time()))
             note = f' · {stats["error"]}' if stats['error'] else ''
             if wait:
                 note += f' · ⏳ {wait}s'
+            if scan:
+                lines.append(f'{stats["label"]} · {stats.get("scanned", 0):,} · {stats["floods"]}{note}')
+                continue
             lines.append(
                 f'{stats["label"]} · {stats["checked"]:,} · {stats["edited"]:,} · '
                 f'{stats["speed"]:.2f} · {stats["floods"]}{note}'

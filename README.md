@@ -26,10 +26,11 @@ Copy `.env.example` to `.env`. Set `API_ID`, `API_HASH`, `BOT_TOKEN`, the full n
 
 ## One main bot and up to four workers
 
-The main bot takes admin commands, scans the inclusive ID range and participates in editing. The extra bots start automatically in the same process. They have separate Telegram sessions in `/data` and no command handlers. Use distinct bot IDs and a single running instance for this data volume. Duplicate bot IDs or malformed tokens fail configuration checks before the job starts.
+The main bot takes admin commands and works alongside the other bots during both scanning and editing. The extra bots start automatically in the same process. They have separate Telegram sessions in `/data` and no command handlers. Use distinct bot IDs and a single running instance for this data volume. Duplicate bot IDs or malformed tokens fail configuration checks before the job starts.
 
-- The scanner records eligible message IDs in SQLite. Each available bot takes a different batch, reads its own Telegram file references, prepares captions, edits and verifies them. Batches finish in parallel, so a lower ID may finish after a higher one. The last processed link is informational. Resume uses the exact pending IDs, including on retries.
-- `/status` shows the combined progress and a line for Main and each worker. Checked and edited counts are for the current run or retry, including its resumes. The speed is measured since the latest editing phase started. Wait counts and remaining seconds are per bot. Scanning and previews use the main bot alone.
+- During scanning, each ready bot reads a different batch of up to 200 message IDs at the same time. Five bots can check up to 1,000 IDs per round. Missing IDs across these batches are grouped for up to two more reads. A worker read error sends its batch back to the main bot for a fresh read. SQLite records the results and advances the scan position only after a full round. An interrupted round can be read again safely on resume.
+- During editing, each available bot takes a different batch, reads its own Telegram file references, prepares captions, edits and verifies them. Batches finish in parallel, so a lower ID may finish after a higher one. The last processed link is informational. Resume uses the exact pending IDs, including on retries.
+- `/status` shows the combined progress and a line for Main and each worker. During the scan, it shows the number of IDs checked by each bot in completed rounds. An ID counts once even if it needed extra reads. Earlier versions saved only the overall scan count, so per-bot totals start from the upgrade for an existing scan. After scanning, each bot shows its checked and edited counts, speed and waits. Previews use the main bot alone.
 - Each bot observes its Telegram FloodWait and saves the deadline on the VPS. Other healthy clients can continue their own work. Telegram limits and channel latency can affect all clients. Five bots do not guarantee five times the speed.
 - Workers that fail startup or lack permission are excluded. If a worker loses access during a batch, unfinished IDs stay queued for the available bots. A failed main scan or a lack of usable editors pauses the job. Use `/bots` when idle to recheck permissions after fixing them or after a startup wait expires. For sign-in failures, check the tokens, recreate the container and check `/bots` again.
 - The main session must match `BOT_TOKEN`. Worker session names use the bot's numeric ID so reordering the token list cannot swap accounts. Keep the volume private and reuse it when rebuilding.
@@ -63,7 +64,7 @@ The quality label uses the video height, including cached heights. It does not r
 | Bot command | What happens |
 | --- | --- |
 | /bots | Show configured sessions, permissions and current waits. Recheck permissions when idle. |
-| /bots 123 | While idle, compare video 123 across the sessions. No media streaming or edits. |
+| /bots 123 | While idle, compare video 123 across the sessions. Healthy bots check current permissions and read the post in parallel. No media streaming or edits. |
 | /preview 1 20 | Show up to three proposed captions. Stops after three samples. No channel edits or changes to the saved job. |
 | /apply 1 20 | Scan message IDs 1 through 20, then replace eligible captions. |
 | /status | Show the current or most recently updated job, even after a restart. |
@@ -77,7 +78,7 @@ The quality label uses the video height, including cached heights. It does not r
 | /status 5 | Look up task #5, including an older task. |
 | /resume 5 | Resume task #5. Only one job can run at a time. |
 
-For a large range, /apply 1 100000 means **message IDs**, inclusive. It may contain fewer than 100,000 files. The first progress bar counts IDs scanned in batches of 200 and shows videos found so far. Text, photos and missing messages do not inflate the video total. The second bar shows the exact number of candidate files, processed count, remaining queue, successful edits, unchanged captions, skipped files, failures and estimated time for the current phase. The estimate starts after progress is measured. One Telegram message is refreshed periodically.
+For a large range, /apply 1 100000 means **message IDs**, inclusive. It may contain fewer than 100,000 files. The first progress bar counts IDs in completed scan rounds and shows videos found so far. Text, photos and missing messages do not inflate the video total. The second bar shows the exact number of candidate files, processed count, remaining queue, successful edits, unchanged captions, skipped files, failures and estimated time for the current phase. The estimate starts after progress is measured. One Telegram message is refreshed periodically.
 
 ## Separate issue lists and retries
 
@@ -107,7 +108,7 @@ The default Compose volume captionbot_data is mounted at /data. Keep it across u
 
 Read the latest snapshot with `docker compose exec bot cat /data/progress.json`. If the bot is stopped, use `docker compose run --rm --no-deps bot cat /data/progress.json` from the same project. Timestamps are UTC. The start link points to the requested first ID, which may be missing. The scan cursor, last processed link and last confirmed successful edit link are separate. A link stays null until that event occurs. Private links require channel access.
 
-SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, metadata cache and original captions. Each scan batch and each file result is committed with its counters. The JSON snapshot is atomically replaced after each checkpoint and rebuilt from SQLite at startup. Resume uses the queue, so it does not depend on consecutive message IDs. If Telegram accepted an edit just before a crash, an already matching caption is counted as unchanged on resume.
+SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, metadata cache and original captions. Each scan round and each file result is committed with its counters. The JSON snapshot is atomically replaced after each checkpoint and rebuilt from SQLite at startup. Resume uses the queue, so it does not depend on consecutive message IDs. If Telegram accepted an edit just before a crash, an already matching caption is counted as unchanged on resume.
 
 ## Speed and media handling
 

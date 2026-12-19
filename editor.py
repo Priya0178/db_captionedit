@@ -134,14 +134,20 @@ class Editor:
                 await self.wait(2**attempt)
                 attempt += 1
 
-    async def messages(self, ids, *, confirming=False):
+    async def read_posts(self, ids, *, confirming=False):
+        return await self.call(
+            self.client.get_messages, self.store.channel, ids, replies=0, confirming=confirming
+        )
+
+    async def messages(self, ids, *, confirming=False, scan_read=None):
         # Never discard the good results of a partial batch. Re-read only missing IDs.
         found = {}
         missing = ids
         for attempt in range(3):
-            result = await self.call(
-                self.client.get_messages, self.store.channel, missing, replies=0, confirming=confirming
-            )
+            if scan_read:
+                result = await scan_read(missing, attempt)
+            else:
+                result = await self.read_posts(missing, confirming=confirming)
             found.update((m.id, m) for m in result if m and not m.empty)
             missing = [mid for mid in missing if mid not in found]
             if not missing or (confirming and self.stop.is_set()):
@@ -150,11 +156,14 @@ class Editor:
                 await self.wait(0.25)
         return found
 
+    async def scan_window(self, start, last):
+        ids = list(range(start, min(start + BATCH, last + 1)))
+        return ids, await self.messages(ids)
+
     async def scan(self, job):
         while job.scanning:
-            start = job.first + job.scanned
-            ids = list(range(start, min(start + BATCH, job.last + 1)))
-            messages = await self.messages(ids)
+            self.check_stop()
+            ids, messages = await self.scan_window(job.first + job.scanned, job.last)
             files = [
                 (mid, media.file_unique_id) for mid in ids if (media := video_of(messages.get(mid)))
             ]

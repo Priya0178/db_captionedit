@@ -5,6 +5,7 @@ import logging
 import math
 import re
 import time
+from collections import Counter, deque
 from dataclasses import dataclass
 
 from pyrogram import Client
@@ -48,8 +49,8 @@ class Account:
         self.until = max(self.until, deadline)
         self.store.save_wait(self.bot_id, self.until)
 
-    async def check(self):
-        """Check the authenticated identity and rights without editing any posts."""
+    async def check(self, mid=None):
+        """Refresh permissions and optionally compare a video without editing it."""
         if not self.client.is_initialized:
             if not self.error or self.error == 'Starting':
                 self.error = 'Offline'
@@ -61,14 +62,37 @@ class Account:
             if self.error == 'Starting':
                 self.error = 'Recheck after wait'
             return
+
+        async def read_video():
+            return await asyncio.wait_for(
+                self.client.get_messages(self.store.channel, [mid], replies=0), 20
+            )
+
         try:
-            user = await asyncio.wait_for(self.client.get_chat_member(self.store.channel, 'me'), 20)
+            membership = asyncio.wait_for(self.client.get_chat_member(self.store.channel, 'me'), 20)
+            parallel = mid is not None and not self.error
+            if parallel:
+                # Both reads are independent on an already authenticated, healthy session.
+                user, posts = await asyncio.gather(membership, read_video(), return_exceptions=True)
+                waits = [r for r in (user, posts) if isinstance(r, FloodWait)]
+                if waits:
+                    raise max(waits, key=lambda exc: exc.value)
+                for result in (user, posts):
+                    if isinstance(result, BaseException):
+                        raise result
+            else:
+                user = await membership
             allowed = user.status == ChatMemberStatus.OWNER or (
                 user.status == ChatMemberStatus.ADMINISTRATOR
                 and user.privileges
                 and user.privileges.can_edit_messages
             )
             self.error = '' if allowed else 'Needs Edit Messages'
+            if mid is not None and allowed:
+                if not parallel:
+                    posts = await read_video()
+                if posts and posts[0] and posts[0].id == mid and (media := video_of(posts[0])):
+                    return media.file_unique_id
         except FloodWait as exc:
             self.defer(time.time() + exc.value + 1)
             self.error = 'Recheck after wait'
@@ -85,23 +109,6 @@ class Account:
             self.error = type(exc).__name__
             LOG.warning('%s startup failed (%s)', self.label, self.error)
             await self.close()
-
-    async def sample(self, mid):
-        if self.error or self.until > time.time():
-            return None
-        try:
-            posts = await asyncio.wait_for(
-                self.client.get_messages(self.store.channel, [mid], replies=0), 20
-            )
-        except FloodWait as exc:
-            self.defer(time.time() + exc.value + 1)
-            return None
-        except (RPCError, OSError, ValueError) as exc:
-            self.error = type(exc).__name__
-            return None
-        if posts and posts[0] and posts[0].id == mid and (media := video_of(posts[0])):
-            return media.file_unique_id
-        return None
 
     async def close(self):
         try:
@@ -138,10 +145,9 @@ class Fleet:
 
     async def check(self, mid=None):
         async with self.check_lock:
-            await asyncio.gather(*(slot.check() for slot in self.accounts))
+            samples = await asyncio.gather(*(slot.check(mid) for slot in self.accounts))
             if mid is None:
                 return self.report()
-            samples = await asyncio.gather(*(slot.sample(mid) for slot in self.accounts))
             if not samples[0]:
                 return (
                     self.report()
@@ -174,7 +180,7 @@ class Fleet:
 
 
 class TeamEditor(Editor):
-    """A single scanner and bounded, disjoint batches shared by the editing bots."""
+    """Scan disjoint ranges in parallel, then share the verified edit queue."""
 
     def __init__(self, fleet, store, **options):
         super().__init__(fleet.main.client, store, account=fleet.main, **options)
@@ -196,6 +202,7 @@ class TeamEditor(Editor):
             account = editor.account
             key = str(account.bot_id)
             stats = previous.get(key, {'checked': 0, 'edited': 0, 'floods': 0, 'last_id': None})
+            stats.setdefault('scanned', 0)
             stats.update(label=account.label, error=account.error, until=account.until, speed=0.0)
             job.bots[key] = stats
             editor.job = job
@@ -216,6 +223,59 @@ class TeamEditor(Editor):
     def status(self):
         self.update_rates()
         return super().status()
+
+    def scanners(self):
+        now = time.time()
+        return [e for e in self.editors if not e.account.error and e.wait_until <= now]
+
+    async def scan_window(self, start, last):
+        # Keep only one bounded window in memory. Commit it as one contiguous checkpoint.
+        width = BATCH * max(1, len(self.scanners()))
+        ids = list(range(start, min(start + width, last + 1)))
+        counts = Counter()
+
+        async def read(missing, attempt):
+            return await self.read_window(missing, attempt, counts)
+
+        messages = await self.messages(ids, scan_read=read)
+        # Publish counts only for a complete window. Gap retries don't inflate scan progress.
+        for editor, count in counts.items():
+            if editor.stats is not None:
+                editor.stats['scanned'] += count
+        return ids, messages
+
+    async def read_window(self, ids, attempt, counts):
+        # Repack gaps from all batches together, preserving both retries. Rotate readers
+        # so a partial response from a worker can be checked by another account.
+        posts = []
+        pending = deque(ids[i : i + BATCH] for i in range(0, len(ids), BATCH))
+        while pending:
+            self.check_stop()
+            readers = self.scanners() or [self]
+            shift = attempt % len(readers)
+            readers = readers[shift:] + readers[:shift]
+            parts = [pending.popleft() for _ in range(min(len(readers), len(pending)))]
+            requests = [e.read_posts(part) for e, part in zip(readers, parts)]
+            results = await asyncio.gather(*requests, return_exceptions=True)
+            self.check_stop()
+            for editor, part, result in zip(readers, parts, results):
+                if isinstance(result, (OSError, RPCError)) and editor is not self:
+                    # Lost channel access must not turn an entire range into missing posts.
+                    self.retire(editor, result)
+                    editor = self
+                    result = await self.read_posts(part)
+                if isinstance(result, BaseException):
+                    raise result
+                if attempt == 0:
+                    counts[editor] += len(part)
+                posts.extend(result)
+        return posts
+
+    def retire(self, editor, exc):
+        error = type(exc).__name__
+        editor.account.error = editor.stats['error'] = error
+        self.store.save(self.job)
+        LOG.warning('%s unavailable (%s). Uncommitted rows remain queued.', editor.account.label, error)
 
     async def process_queue(self, job):
         self.baselines = [e.stats['checked'] for e in self.editors]
@@ -252,14 +312,7 @@ class TeamEditor(Editor):
                 except Paused:
                     return
                 except (OSError, RPCError) as exc:
-                    error = type(exc).__name__
-                    editor.account.error = editor.stats['error'] = error
-                    self.store.save(job)
-                    LOG.warning(
-                        '%s unavailable (%s). Uncommitted rows remain queued.',
-                        editor.account.label,
-                        error,
-                    )
+                    self.retire(editor, exc)
                     return
 
         async with asyncio.TaskGroup() as group:
