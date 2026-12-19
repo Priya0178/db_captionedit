@@ -19,9 +19,9 @@ from metadata import caption_details, format_caption, inspect_media
 from progress import display
 
 BATCH = 200
-# Reuse metadata across filenames, but rebuild older queued captions without a filename.
+# Reuse cached metadata while rebuilding queued captions with the new spacing.
 DETAILS_PREFIX = 'v2:'
-CAPTION_PREFIX = 'v3:'
+CAPTION_PREFIX = 'v4:'
 VIDEO_EXTENSIONS = ('.mkv', '.mp4', '.avi', '.mov', '.webm', '.m4v', '.ts')
 LOG = logging.getLogger(__name__)
 

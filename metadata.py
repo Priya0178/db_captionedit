@@ -98,8 +98,8 @@ def format_caption(name, details):
     if not name or not details:
         return (name or details or 'File')[:1024]
     # Keep the metadata lines intact even when the filename is unusually long.
-    details = details[:1022]
-    return f'{name[: 1023 - len(details)]}\n{details}'
+    suffix = '\n\n' + details[:1021]
+    return name[: 1024 - len(suffix)] + suffix
 
 
 def make_caption(name, data):

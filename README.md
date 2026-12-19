@@ -25,12 +25,13 @@ Copy .env.example to .env. Set API_ID, API_HASH, BOT_TOKEN, the full numeric CHA
 
 With video metadata, the preview and channel post use the same bold caption.
 
-**Movie.Name.2026.mkv**  
+**Movie.Name.2026.mkv**
+
 **🎬480p ⏳1h35m4s**  
 **🔊Hindi, English**  
 **💬English**
 
-The first line shows the original filename, including its extension, when available. The next lines show quality and duration, audio languages and embedded subtitle languages. Each uses `None` when no language is available, including untagged tracks. Missing height or duration also appears as `None`. If the probe finds no usable video metadata, only the bold filename is shown. The bot leaves the actual filename unchanged.
+The first line shows the original filename, including its extension, when available. A blank line separates the filename from the quality, duration, audio languages and embedded subtitle languages. Each uses `None` when no language is available, including untagged tracks. Missing height or duration also appears as `None`. If the probe finds no usable video metadata, only the bold filename is shown. The bot leaves the actual filename unchanged.
 
 Preview a small range with `/preview 1 20`. After the update, `/resume` continues pending files with the new layout. To change previously processed messages, run `/apply` again for those IDs. Cached audio and subtitle details are reused. Each message gets its own filename even when several messages share the same media.
 
