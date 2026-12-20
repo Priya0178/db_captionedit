@@ -10,10 +10,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 from pyrogram import filters, idle
 from pyrogram.enums import ParseMode
-from pyrogram.errors import FloodWait, MessageNotModified
 
 from editor import Editor, MetadataGate, Paused
 from fleet import RECHECK, Fleet, TeamEditor, bot_tokens
+from live_status import LiveStatus
 from progress import Store, display
 
 load_dotenv()
@@ -65,6 +65,7 @@ admin = filters.private & filters.user(ADMINS)
 plain = {'parse_mode': ParseMode.DISABLED, 'disable_web_page_preview': True}
 active = None
 task = None
+final_report = None
 HELP = """🎬 Channel caption editor
 /preview FIRST_ID LAST_ID — show up to 3 samples
 /apply FIRST_ID LAST_ID — scan and replace captions
@@ -81,37 +82,18 @@ HELP = """🎬 Channel caption editor
 Use inclusive message IDs, for example /preview 1 20."""
 
 
-async def update(status, editor):
-    # A progress update is also a Telegram edit. Never keep extending a cooldown.
-    remaining = editor.wait_until - time.time()
-    if remaining > 0:
-        return math.ceil(remaining)
-    try:
-        text = editor.status()
-        job = editor.job
-        if job.state in ('completed', 'errors') and job.issue_count:
-            text += '\n\n' + editor.store.issues(job, compact=True)
-        await status.edit_text(text, **plain)
-    except MessageNotModified:
-        pass
-    except FloodWait as exc:
-        editor.cooldown(exc.value, 'status')
-        return exc.value + 1
-    except Exception:
-        LOG.warning('Progress message unavailable. Use /status.', exc_info=True)
-    return 0
-
-
-async def report(status, editor):
-    pause = 0
-    while True:
-        await asyncio.sleep(max(INTERVAL, pause))
-        pause = await update(status, editor)
+async def cancel_final_report():
+    global final_report
+    if final_report is not None:
+        previous, final_report = final_report, None
+        previous.cancel()
+        await asyncio.gather(previous, return_exceptions=True)
 
 
 async def execute(editor, request, job, preview, *, recheck=False):
-    global active
+    global active, final_report
     try:
+        await cancel_final_report()
         if recheck:
             status = await request.reply_text(f'Checking Task #{job.id} failures · No channel edits')
             try:
@@ -128,14 +110,19 @@ async def execute(editor, request, job, preview, *, recheck=False):
             except Paused:
                 await status.edit_text('Preview stopped.')
             return
-        status = await request.reply_text(display(job), **plain)
-        reporter = asyncio.create_task(report(status, editor))
+        live = editor.live = LiveStatus(request, editor, job, INTERVAL)
+        retry = await live.refresh(initial=True)
+        reporter = asyncio.create_task(live.run(retry))
         try:
             await editor.run(job)
+            live.finished.set()
+            retry = await reporter
+            if retry:
+                final_report = asyncio.create_task(live.retry_final(retry))
         finally:
-            reporter.cancel()
-            await asyncio.gather(reporter, return_exceptions=True)
-        await update(status, editor)
+            if not reporter.done():
+                reporter.cancel()
+                await asyncio.gather(reporter, return_exceptions=True)
     except Exception as exc:
         LOG.exception('Command failed')
         if job and (saved := store.load(job.id)).state == 'running':
@@ -218,6 +205,11 @@ async def handle(client, message):
             return await message.reply_text(store.issues(job, page), **plain)
         if command == 'status':
             if active and active.job and active.job.id == job.id:
+                live = getattr(active, 'live', None)
+                if live:
+                    reply = await message.reply_text(live.render(), **plain)
+                    live.follow(message, reply)
+                    return reply
                 return await message.reply_text(active.status(), **plain)
             return await message.reply_text(display(job), **plain)
     if active:
@@ -316,6 +308,7 @@ async def main():
                     except TimeoutError:
                         LOG.info('Shutdown. Check /status on restart.')
             finally:
+                await cancel_final_report()
                 await fleet.close()
 
 
