@@ -3,10 +3,13 @@
 import json
 import logging
 import sqlite3
-import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+
+from status_ui import display
+
+__all__ = ['Job', 'Store', 'display', 'timestamp']
 
 LOG = logging.getLogger(__name__)
 
@@ -494,94 +497,3 @@ class Store:
     def cache(self, key, details):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO cache VALUES (?,?)', (key, details))
-
-
-def display(job, speed=0):
-    scan = job.scanning
-    done, total = job.progress
-    # Avoid displaying 100% while files are still pending.
-    percent = (done * 1000 // total) / 10 if total else 100
-    filled = 16 * done // total if total else 16
-    bar = '█' * filled + '░' * (16 - filled)
-    status = {
-        'running': 'Scanning' if scan else 'Editing',
-        'paused': 'Paused',
-        'completed': 'Completed',
-        'errors': 'Finished with errors',
-    }[job.state]
-    if job.retry_total:
-        status = {'running': 'Retrying issues', 'paused': 'Retry paused'}.get(
-            job.state, 'Retry finished'
-        )
-    lines = [
-        f'🎬 Task #{job.id} · {status}',
-        f'{bar} {percent:.1f}%',
-        f'IDs {job.first}–{job.last}  ·  Started {job.started[:16].replace("T", " ")} UTC',
-    ]
-    if job.retry_total:
-        lines += [
-            f'📁 Task files {job.total:,}  ·  Edited {job.edited:,}  ·  Failed {job.failed:,}',
-            f'🔄 Checked {done:,} / {total:,} issues',
-            f'✅ Resolved {job.retry_fixed:,}  ·  Still open in selection {done - job.retry_fixed:,}',
-        ]
-    elif scan:
-        lines += [f'🔎 IDs checked  {done:,} / {total:,}', f'📁 Video files found  {job.total:,}']
-    else:
-        lines += [
-            f'📁 Files processed  {done:,} / {total:,}',
-            f'✅ Edited {job.edited:,}  ·  Pending {job.pending:,}',
-            f'⏭ Unchanged {job.unchanged:,}  ·  Skipped {job.skipped:,}',
-            f'⚠️ Failed {job.failed:,}',
-        ]
-    bold_only = sum(stats.get('bold_only', 0) for stats in job.bots.values())
-    if bold_only:
-        lines.append(f'Bold only {bold_only:,} (included in bot edits)')
-    other = job.scanned - job.total - job.unavailable
-    if job.unavailable or other:
-        lines.append(f'🔎 Unavailable IDs {job.unavailable:,}  ·  Other posts {other:,}')
-    if job.filename_only:
-        lines.append(f'📝 Filename only {job.filename_only:,} (included above)')
-    lines.append(f'📋 Open issues {job.issue_count:,}  ·  /issues {job.id}')
-    if job.issue_count and job.state in ('completed', 'errors'):
-        lines.append(f'Retry issues  /retry {job.id}')
-    wait = int(job.wait_until - time.time())
-    if wait > 0:
-        lines.append(f'⏳ Telegram wait  {wait}s')
-    elif speed > 0 and done < total and job.state == 'running':
-        seconds = int((total - done) / speed)
-        lines.append(
-            f'⚡ {speed:.2f} {"IDs" if scan else "files"}/s  ·  ETA {seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}'
-        )
-    if job.bots:
-        lines.append(
-            '🤖 Bots · IDs scanned · FloodWait'
-            if scan
-            else '🤖 Bots · checked · edited · files/s · FloodWait'
-        )
-        for stats in job.bots.values():
-            wait = max(0, int(stats['until'] - time.time()))
-            note = f' · {stats["error"]}' if stats['error'] else ''
-            if wait:
-                note += f' · ⏳ {wait}s'
-                if stats.get('operation'):
-                    note += f' ({stats["operation"]})'
-            if scan:
-                lines.append(f'{stats["label"]} · {stats.get("scanned", 0):,} · {stats["floods"]}{note}')
-                continue
-            lines.append(
-                f'{stats["label"]} · {stats["checked"]:,} · {stats["edited"]:,} · '
-                f'{stats["speed"]:.2f} · {stats["floods"]}{note}'
-            )
-    lines.append(f'🔗 Start  {job.link(job.first)}')
-    if scan and done:
-        lines.append(f'🔎 Scanned to  {job.link(job.first + done - 1)}')
-    if job.last_processed:
-        lines.append(f'📍 Last processed  {job.link(job.last_processed)}')
-    lines.append(f'✏️ Last edited  {job.link(job.last_edited) or "—"}')
-    if job.error:
-        lines.append(job.error)
-    if job.state in ('paused', 'errors'):
-        lines.append(
-            f'/resume {job.id}' + (' to retry failed files' if job.state == 'errors' else ' to continue')
-        )
-    return '\n'.join(lines)

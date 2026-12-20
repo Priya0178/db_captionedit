@@ -20,7 +20,16 @@ MAX_CHUNKS=4
 METADATA_DELAY=1
 MEDIA_SESSION_REUSE=1
 PROGRESS_INTERVAL=8
+STATUS_RICH=1
 ```
+
+## Status layout B
+
+The task message and private `/status` replies show the progress bar, speed, ETA, file totals and a worker table. The scan uses IDs until the total file count is known. During editing, **FW** counts FloodWait events and **Gap** shows the current metadata delay per bot. Wait countdowns and the operation that triggered them appear below the table. Start, Processed and Last edit open the corresponding channel posts when available. During scanning, Scanned opens the most recently scanned ID.
+
+Rich tables are enabled by default. The main bot uses Telegram’s HTTPS Bot API only for these private status messages. The other commands and all channel reads and edits stay on Pyrofork. A rejected rich format falls back to a fixed-width table with the same buttons. Set `STATUS_RICH=0` to use that format directly. No additional token is needed.
+
+The shared delay, recovery and DC counters are live metrics. Saved multi-bot tasks show the last saved Gap for each worker when available. A dash means the older checkpoint has no recorded delay.
 
 ## Media connections and FloodWait diagnosis
 
@@ -48,7 +57,7 @@ The main bot takes admin commands and works alongside the other bots during both
 
 - During scanning, each ready bot reads a different batch of up to 200 message IDs at the same time. Five bots can check up to 1,000 IDs per round. Missing IDs across these batches are grouped for up to two more reads. A worker read error sends its batch back to the main bot for a fresh read. SQLite records the results and advances the scan position only after a full round. An interrupted round can be read again safely on resume.
 - During editing, each available bot takes a different batch, reads its own Telegram file references, prepares captions, edits and verifies them. Batches finish in parallel, so a lower ID may finish after a higher one. The last processed link is informational. Resume uses the exact pending IDs, including on retries.
-- `/status` shows the combined progress and a line for Main and each worker. During the scan, it shows the number of IDs checked by each bot in completed rounds. An ID counts once even if it needed extra reads. Earlier versions saved only the overall scan count, so per-bot totals start from the upgrade for an existing scan. After scanning, each bot shows its checked and edited counts, speed and waits. Previews use the main bot alone.
+- `/status` shows the combined progress and a row for Main and each worker. During the scan, it shows the number of IDs checked by each bot in completed rounds. An ID counts once even if it needed extra reads. Earlier versions saved only the overall scan count, so per-bot totals start from the upgrade for an existing scan. After scanning, each bot shows its checked and edited counts, speed and waits. Previews use the main bot alone.
 - Each bot observes its Telegram FloodWait and saves the deadline on the VPS. Other healthy clients can continue their own work. Telegram limits and channel latency can affect all clients. Five bots do not guarantee five times the speed.
 - Workers that fail startup or lack permission are excluded. If a worker loses access during a batch, unfinished IDs stay queued for the available bots. A failed main scan or a lack of usable editors pauses the job. Use `/bots` when idle to recheck permissions after fixing them or after a startup wait expires. For sign-in failures, check the tokens, recreate the container and check `/bots` again.
 - The main session must match `BOT_TOKEN`. Worker session names use the bot's numeric ID so reordering the token list cannot swap accounts. Keep the volume private and reuse it when rebuilding.

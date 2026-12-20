@@ -677,26 +677,29 @@ class Editor:
             self.last_count, self.last_change = count, now
         stalled = job.state == 'running' and now - self.last_change >= 60
         elapsed = now - self.since
-        text = display(job, (count - self.baseline) / elapsed if elapsed > 0 and not stalled else 0)
-        if stalled:
-            text += f'\nNo verified progress for {int(now - self.last_change)}s · ETA paused'
-        if self.metadata_gate:
-            gate = self.metadata_gate
-            text += f'\nMetadata · shared {gate.shared.gap:.2f}s/chunk'
-            if gate.shared.gap > gate.base:
-                text += f' · recovery {gate.shared.clean}/{RECOVERY_PROBES}'
-            text += '\n'
-            text += ' · '.join(
-                f'{e.label} {gate.state(e).gap:.2f}s' for e in getattr(self, 'editors', [self])
-            )
-            if not self.stats and self.wait_until > time.time():
-                text += f' · wait {int(self.wait_until - time.time()) + 1}s'
-        pools = [
-            e.account.pool for e in getattr(self, 'editors', [self]) if getattr(e.account, 'pool', None)
-        ]
-        if pools:
-            text += f'\nMedia DC sessions · opened {sum(p.opened for p in pools)} · reused {sum(p.reused for p in pools)}'
-        return text
+        speed = (count - self.baseline) / elapsed if elapsed > 0 and not stalled else 0
+        return self.render_status(job, speed, int(now - self.last_change) if stalled else 0)
+
+    def initial_status(self, job):
+        return self.render_status(job)
+
+    def render_status(self, job, speed=0, stalled=0):
+        editors = getattr(self, 'editors', [self])
+        gate = self.metadata_gate
+        pools = [e.account.pool for e in editors if getattr(e.account, 'pool', None)]
+        return display(
+            job,
+            speed,
+            live=True,
+            stalled=stalled,
+            gaps={e.label: gate.state(e).gap for e in editors} if gate else {},
+            shared=gate.shared.gap if gate else None,
+            recovery=(gate.shared.clean, RECOVERY_PROBES)
+            if gate and gate.shared.gap > gate.base
+            else None,
+            sessions=(sum(p.opened for p in pools), sum(p.reused for p in pools)) if pools else None,
+            wait_until=self.wait_until if not self.stats else 0,
+        )
 
     async def process_queue(self, job):
         while rows := self.store.batch(job, BATCH):
@@ -724,6 +727,12 @@ class Editor:
             self.job = job = self.store.load(job.id)
             job.state, job.error = 'paused', type(exc).__name__
         finally:
+            # A saved table should show each bot's final gap, not a later task's delay.
+            if self.metadata_gate:
+                for worker in getattr(self, 'editors', ()):
+                    stats = job.bots.get(str(worker.account.bot_id))
+                    if stats is not None:
+                        stats['gap'] = self.metadata_gate.state(worker).gap
             self.store.save(job)
 
     async def recheck(self, job, *, repair=False):

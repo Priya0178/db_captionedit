@@ -3,7 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py metadata.py progress.py editor.py fleet.py media_pool.py live_status.py ./
+COPY bot.py metadata.py progress.py editor.py fleet.py media_pool.py live_status.py status_ui.py status_transport.py ./
 ENV DATA_DIR=/data
 VOLUME /data
 CMD ["python", "-u", "bot.py"]

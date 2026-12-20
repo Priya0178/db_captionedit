@@ -7,3 +7,5 @@
 !fleet.py
 !media_pool.py
 !live_status.py
+!status_ui.py
+!status_transport.py

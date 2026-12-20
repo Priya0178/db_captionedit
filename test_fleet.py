@@ -16,8 +16,9 @@ from pyrogram import Client
 from pyrogram.enums import ChatMemberStatus, ChatType
 from pyrogram.errors import ChatAdminRequired, FloodWait
 
+from editor import MetadataGate
 from fleet import Fleet, TeamEditor, bot_tokens
-from progress import Store
+from progress import Store, display
 
 CHANNEL = -1001234567890
 TOKENS = [f'{i}:dummy' for i in range(100, 105)]
@@ -134,6 +135,26 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError) as exc:
                 bot_tokens(TOKENS[0], invalid)
             self.assertNotIn('secret', str(exc.exception))
+
+    async def test_initial_worker_table_and_saved_gaps(self):
+        gate = MetadataGate(self.store, 0)
+        team = TeamEditor(self.fleet, self.store, delay=0, metadata_gate=gate)
+        gate.state(team.editors[-1]).gap = 2
+        job = self.store.create(100, 104)
+        first = team.initial_status(job)
+        self.assertIn('<th>IDs scanned</th>', first.rich)
+        self.assertIn('<td>W4</td>', first.rich)
+        self.assertFalse(job.bots)
+        self.assertEqual(len(first.buttons), 1)
+        with patch('editor.inspect_media', new=self.channel.probe):
+            await team.run(job)
+        gate.state(team.editors[-1]).gap = 8
+        saved = display(self.store.load(job.id))
+        self.assertIn('Completed', saved)
+        self.assertIn('<th>Checked</th>', saved.rich)
+        self.assertIn('2.00s', saved.rich)
+        self.assertNotIn('8.00s', saved.rich)
+        self.assertEqual(len(saved.buttons), 3)
 
     async def test_sessions_and_rights(self):
         slots = self.fleet.accounts

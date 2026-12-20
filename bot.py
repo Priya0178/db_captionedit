@@ -14,7 +14,9 @@ from pyrogram.enums import ParseMode
 from editor import Editor, MetadataGate, Paused
 from fleet import RECHECK, Fleet, TeamEditor, bot_tokens
 from live_status import LiveStatus
+from media_pool import WAITS
 from progress import Store, display
+from status_transport import StatusSender
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -36,6 +38,10 @@ if not math.isfinite(METADATA_DELAY) or METADATA_DELAY < 0:
 DELAY = float(os.getenv('EDIT_DELAY', '0.4'))
 WORKERS = int(os.getenv('PROBE_WORKERS', '4'))
 INTERVAL = int(os.getenv('PROGRESS_INTERVAL', '8'))
+STATUS_RICH = os.getenv('STATUS_RICH', '1').strip()
+if STATUS_RICH not in ('0', '1'):
+    raise ValueError('STATUS_RICH must be 0 or 1')
+status_sender = StatusSender(os.environ['BOT_TOKEN'].strip() if STATUS_RICH == '1' else None)
 if not (
     1 <= CHUNKS <= 8
     and TIMEOUT >= 1
@@ -110,7 +116,7 @@ async def execute(editor, request, job, preview, *, recheck=False):
             except Paused:
                 await status.edit_text('Preview stopped.')
             return
-        live = editor.live = LiveStatus(request, editor, job, INTERVAL)
+        live = editor.live = LiveStatus(request, editor, job, INTERVAL, status_sender)
         retry = await live.refresh(initial=True)
         reporter = asyncio.create_task(live.run(retry))
         try:
@@ -204,14 +210,21 @@ async def handle(client, message):
         if command == 'issues':
             return await message.reply_text(store.issues(job, page), **plain)
         if command == 'status':
-            if active and active.job and active.job.id == job.id:
-                live = getattr(active, 'live', None)
-                if live:
-                    reply = await message.reply_text(live.render(), **plain)
-                    live.follow(message, reply)
-                    return reply
-                return await message.reply_text(active.status(), **plain)
-            return await message.reply_text(display(job), **plain)
+            current = active if active and active.job and active.job.id == job.id else None
+            live = getattr(current, 'live', None)
+            sender = live.sender if live else status_sender
+            text = live.render() if live else current.status() if current else display(job)
+            try:
+                reply = await sender.send(message, text)
+            except WAITS as exc:
+                LOG.warning('Manual status FloodWait %ss', exc.value)
+                return
+            except OSError:
+                LOG.warning('Manual status request failed. Check /status again.')
+                return
+            if live:
+                live.follow(message, reply)
+            return reply
     if active:
         return await message.reply_text('A task is running. Use /status or /stop.')
     multi = len(fleet.accounts) > 1

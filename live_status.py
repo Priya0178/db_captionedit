@@ -5,7 +5,6 @@ import logging
 import math
 import time
 
-from pyrogram.enums import ParseMode
 from pyrogram.errors import (
     MessageAuthorRequired,
     MessageEditTimeExpired,
@@ -15,15 +14,21 @@ from pyrogram.errors import (
 )
 
 from media_pool import WAITS
-from progress import display
+from status_transport import RichUnavailable, StatusSender
 
 LOG = logging.getLogger(__name__)
-PLAIN = {'parse_mode': ParseMode.DISABLED, 'disable_web_page_preview': True}
-UNEDITABLE = (MessageIdInvalid, MsgIdInvalid, MessageEditTimeExpired, MessageAuthorRequired)
+UNEDITABLE = (
+    MessageIdInvalid,
+    MsgIdInvalid,
+    MessageEditTimeExpired,
+    MessageAuthorRequired,
+    RichUnavailable,
+)
 
 
 class LiveStatus:
-    def __init__(self, request, editor, job, interval):
+    def __init__(self, request, editor, job, interval, sender=None):
+        self.sender = sender or StatusSender()
         self.request = request
         self.editor = editor
         self.job = job
@@ -36,12 +41,9 @@ class LiveStatus:
 
     def render(self, initial=False):
         job = self.editor.job or self.job
-        text = display(job) if initial else self.editor.status()
-        text += time.strftime('\n🕒 Updated %H:%M:%S UTC', time.gmtime())
+        text = self.editor.initial_status(job) if initial else self.editor.status()
         if job.state in ('completed', 'errors') and job.issue_count:
-            extra = '\n\n' + self.editor.store.issues(job, compact=True)
-            if len((text + extra).encode('utf-16-le')) <= 8192:
-                text += extra
+            text = text.with_issues(self.editor.store.issues(job, compact=True))
         return text
 
     def follow(self, request, message):
@@ -52,18 +54,20 @@ class LiveStatus:
             self.errors = 0
 
     async def _write(self, text):
+        fallback = False
         target = self.target
         if target is not None:
             try:
-                await target.edit_text(text, **PLAIN)
+                await self.sender.edit(target, text)
                 return
             except UNEDITABLE as exc:
+                fallback = isinstance(exc, RichUnavailable)
                 if target is not self.target:
                     return
                 LOG.warning('Task %s progress target unavailable (%s)', self.job.id, type(exc).__name__)
                 self.target = None
         # Do not quote an old command that might also have been deleted.
-        new = await self.request.reply_text(text, quote=False, **PLAIN)
+        new = await self.sender.send(self.request, text, fallback=fallback)
         if self.target is None:
             self.target = new
             self.replaced_at = time.monotonic()

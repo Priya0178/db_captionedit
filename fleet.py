@@ -6,7 +6,7 @@ import math
 import re
 import time
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pyrogram import Client
 from pyrogram.enums import ChatMemberStatus
@@ -199,20 +199,30 @@ class TeamEditor(Editor):
             self.editors.append(editor)
         self.rate_start = None
 
+    def worker_stats(self, job):
+        result = {}
+        for editor in self.editors:
+            account = editor.account
+            key = str(account.bot_id)
+            stats = {'checked': 0, 'edited': 0, 'floods': 0, 'last_id': None, 'scanned': 0}
+            stats.update(job.bots.get(key, {}))
+            stats.update(label=account.label, error=account.error, until=account.until, speed=0.0)
+            result[key] = stats
+        return result
+
+    def initial_status(self, job):
+        # Show the workers immediately, without committing a new task state.
+        return self.render_status(replace(job, bots=self.worker_stats(job)))
+
     async def run(self, job):
         if job.wait_until:
             # Carry forward an existing single-bot cooldown when upgrading.
             self.account.defer(job.wait_until)
             job.wait_until = 0
-        previous = job.bots
-        job.bots = {}
+        job.bots = self.worker_stats(job)
         for editor in self.editors:
             account = editor.account
-            key = str(account.bot_id)
-            stats = previous.get(key, {'checked': 0, 'edited': 0, 'floods': 0, 'last_id': None})
-            stats.setdefault('scanned', 0)
-            stats.update(label=account.label, error=account.error, until=account.until, speed=0.0)
-            job.bots[key] = stats
+            stats = job.bots[str(account.bot_id)]
             editor.job = job
             editor.stats = stats
             editor.wait_until = account.until
