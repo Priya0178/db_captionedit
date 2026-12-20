@@ -11,13 +11,22 @@ from pyrogram.errors import (
     BadRequest,
     ChannelPrivate,
     ChatAdminRequired,
-    FloodWait,
+    FileReferenceEmpty,
+    FileReferenceExpired,
+    FileReferenceInvalid,
     InternalServerError,
     MessageNotModified,
 )
 from pyrogram.types import Message, MessageEntity
 
-from metadata import cached_quality, caption_details, format_caption, inspect_media
+from media_pool import WAITS, MediaReadError, rpc_name
+from metadata import (
+    CHUNK,
+    cached_quality,
+    caption_details,
+    format_caption,
+    inspect_media,
+)
 from progress import display
 
 BATCH = 200
@@ -233,7 +242,7 @@ class Editor:
                 return
             raise Paused
 
-    def cooldown(self, seconds, operation='request'):
+    def cooldown(self, seconds, operation='request', rpc=None):
         LOG.warning('%s FloodWait %ss during %s', self.label, seconds, operation)
         buffer = 1
         if operation == 'metadata' and self.metadata_gate:
@@ -244,7 +253,7 @@ class Editor:
             if self.stats is not None:
                 self.stats['until'] = self.wait_until
                 self.stats['floods'] += 1
-                self.stats['operation'] = operation
+                self.stats['operation'] = f'{operation} {rpc}' if rpc else operation
         elif self.job:
             self.job.wait_until = self.wait_until
         if self.job:
@@ -263,10 +272,10 @@ class Editor:
                     async with asyncio.timeout(60):
                         return await func(*args, **kwargs)
                 return await func(*args, **kwargs)
-            except FloodWait as exc:
-                self.cooldown(exc.value, operation)
+            except WAITS as exc:
+                self.cooldown(exc.value, operation, rpc_name(exc))
             except (OSError, InternalServerError):
-                if attempt == 3:
+                if attempt == (1 if operation == 'metadata' else 3):
                     raise
                 await self.wait(2**attempt)
                 attempt += 1
@@ -320,16 +329,56 @@ class Editor:
 
     async def inspect(self, media):
         gate = self.metadata_gate
+        pool = getattr(self.account, 'pool', None)
+        if not gate and not pool:
+            return await self.call(
+                inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata'
+            )
 
-        async def attempt():
+        count = 0
+
+        def received():
+            nonlocal count
+            count += 1
+
+        def log_wait(exc):
+            LOG.warning(
+                '%s metadata chunks=%d/%d FloodWait=%ss rpc=%s dc=%s',
+                self.label,
+                count,
+                self.chunks,
+                exc.value,
+                rpc_name(exc),
+                getattr(exc, 'media_dc', 'unknown'),
+            )
+
+        async def read_chunk(index, budget):
+            async def fetch():
+                # Queue locally before reserving a shared slot. A waiting account
+                # never holds the shared gate during setup, transfer or cooldown.
+                async with pool.lock:
+                    if gate:
+                        await gate.take(self)
+                    else:
+                        self.check_stop()
+                    started = time.monotonic()
+                    try:
+                        async with asyncio.timeout(budget):
+                            part = await pool.read(media.file_id, index, CHUNK)
+                    except WAITS as exc:
+                        log_wait(exc)
+                        raise
+                    except (FileReferenceEmpty, FileReferenceInvalid) as exc:
+                        raise MediaReadError(type(exc).__name__) from None
+                    return part, time.monotonic() - started
+
+            return await self.call(fetch, operation='metadata')
+
+        async def legacy():
+            nonlocal count
             count = 0
-
-            def received():
-                nonlocal count
-                count += 1
-
             try:
-                result = await inspect_media(
+                return await inspect_media(
                     self.client,
                     media,
                     self.chunks,
@@ -337,19 +386,17 @@ class Editor:
                     before_chunk=lambda: gate.take(self),
                     on_chunk=received,
                 )
-            except FloodWait as exc:
-                LOG.warning(
-                    '%s metadata chunks=%d/%d FloodWait=%ss', self.label, count, self.chunks, exc.value
-                )
+            except WAITS as exc:
+                log_wait(exc)
                 raise
-            LOG.info('%s metadata chunks=%d/%d', self.label, count, self.chunks)
-            return result
 
-        if not gate:
-            return await self.call(
-                inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata'
+        if pool:
+            data = await inspect_media(
+                self.client, media, self.chunks, self.timeout, read_chunk=read_chunk, on_chunk=received
             )
-        data = await self.call(attempt, operation='metadata')
+        else:
+            data = await self.call(legacy, operation='metadata')
+        LOG.info('%s metadata chunks=%d/%d', self.label, count, self.chunks)
         if gate and data:
             gate.success(self)
         return data
@@ -544,11 +591,37 @@ class Editor:
         pending = deque()
         iterator = iter(rows)
 
+        async def prepare_current(mid, uid, target):
+            message = messages.get(mid)
+            try:
+                return await self.prepare(message, uid, target)
+            except FileReferenceExpired:
+                # A reference can expire during a long cooldown. Only re-read
+                # this post and only retry a refreshed reference for the same file.
+                fresh = (await self.messages([mid])).get(mid)
+                old, new = self.edit_media(message), self.edit_media(fresh)
+                if (
+                    not old
+                    or not new
+                    or not old.file_unique_id
+                    or old.file_unique_id != new.file_unique_id
+                ):
+                    raise MediaReadError('Media changed while refreshing file reference') from None
+                if message.caption != fresh.caption:
+                    raise MediaReadError('Caption changed during edit') from None
+                if old.file_id == new.file_id:
+                    raise MediaReadError('FileReferenceExpired') from None
+                messages[mid] = fresh
+                try:
+                    return await self.prepare(fresh, uid, target)
+                except FileReferenceExpired:
+                    raise MediaReadError('FileReferenceExpired') from None
+
         def schedule():
             row = next(iterator, None)
             if row:
                 mid, uid, target = row
-                task = asyncio.create_task(self.prepare(messages.get(mid), uid, target))
+                task = asyncio.create_task(prepare_current(mid, uid, target))
                 pending.append((mid, task))
 
         try:
@@ -560,11 +633,17 @@ class Editor:
                 try:
                     self.check_stop()
                     mid, task = pending.popleft()
-                    caption = await task
-                    self.check_stop()
-                    schedule()
-                    edit = Edit(mid, messages.get(mid), caption)
-                    await self.send(edit)
+                    try:
+                        caption = await task
+                    except MediaReadError as exc:
+                        self.check_stop()
+                        schedule()
+                        edit = Edit(mid, messages.get(mid), None, 'failed', str(exc))
+                    else:
+                        self.check_stop()
+                        schedule()
+                        edit = Edit(mid, messages.get(mid), caption)
+                        await self.send(edit)
                     staged.append(edit)
                 except Paused:
                     if staged:
@@ -605,6 +684,11 @@ class Editor:
             )
             if not self.stats and self.wait_until > time.time():
                 text += f' · wait {int(self.wait_until - time.time()) + 1}s'
+        pools = [
+            e.account.pool for e in getattr(self, 'editors', [self]) if getattr(e.account, 'pool', None)
+        ]
+        if pools:
+            text += f'\nMedia DC sessions · opened {sum(p.opened for p in pools)} · reused {sum(p.reused for p in pools)}'
         return text
 
     async def process_queue(self, job):

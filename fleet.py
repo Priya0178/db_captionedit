@@ -13,6 +13,7 @@ from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import FloodWait, RPCError
 
 from editor import BATCH, Editor, Paused, video_of
+from media_pool import MediaPool
 from progress import Store
 
 LOG = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ class Account:
     store: Store
     error: str = 'Starting'
     until: float = 0
+    pool: MediaPool | None = None
 
     def __post_init__(self):
         self.until = self.store.wait_for_bot(self.bot_id)
@@ -122,7 +124,7 @@ class Account:
 
 
 class Fleet:
-    def __init__(self, tokens, store, **options):
+    def __init__(self, tokens, store, *, reuse_media=False, **options):
         self.accounts = []
         self.ready = False
         self.check_lock = asyncio.Lock()
@@ -131,7 +133,10 @@ class Fleet:
             name = f'captionworker_{bot_id}' if index else 'captionbot'
             # Only the main bot handles commands. Token order never changes session ownership.
             client = Client(name, bot_token=token, no_updates=bool(index), **options)
-            self.accounts.append(Account(bot_id, f'W{index}' if index else 'Main', client, store))
+            account = Account(bot_id, f'W{index}' if index else 'Main', client, store)
+            if reuse_media:
+                account.pool = MediaPool(client, account.label)
+            self.accounts.append(account)
 
     @property
     def main(self):
@@ -163,6 +168,7 @@ class Fleet:
 
     async def close(self):
         self.ready = False
+        await asyncio.gather(*(slot.pool.close() for slot in self.accounts if slot.pool))
         await asyncio.gather(*(slot.close() for slot in self.accounts[1:]))
 
     def report(self):

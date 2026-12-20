@@ -18,8 +18,25 @@ EDIT_DELAY=0.4
 PROBE_WORKERS=2
 MAX_CHUNKS=4
 METADATA_DELAY=1
+MEDIA_SESSION_REUSE=1
 PROGRESS_INTERVAL=8
 ```
+
+## Media connections and FloodWait diagnosis
+
+Session reuse is on by default. Rebuild the container once. Keep the database and allow existing waits to expire. Each bot uses its existing connection at its home datacenter. It opens one additional in-memory session per other datacenter it needs, only after authorization succeeds. Connections stay available across jobs until shutdown or a connection failure. Each bot uses its own file references and credentials.
+
+During an active job, `/status` shows remote sessions opened and reused since startup. Reuse counts individual chunk reads. Home-DC requests and metadata cache hits do not increase either number. To see which Telegram request reported a wait, run
+
+```bash
+docker compose logs --since 1h bot | grep -E 'Media session reuse|media session ready|FloodWait=.*rpc='
+```
+
+- `rpc=auth.ExportAuthorization` or `rpc=auth.ImportAuthorization` indicates a wait during authorization.
+- `rpc=upload.GetFile` indicates a wait on a file request, even if zero chunks arrived. Connection reuse alone cannot remove file request limits.
+- `chunks=0/4` means that no chunk arrived yet. With session reuse enabled, a wait on a later chunk resumes at that offset within the same probe. Stopping the bot discards partial bytes and keeps the unfinished ID queued.
+
+On connection loss the bot allows one paced retry. Persistent transport errors leave work pending for recovery. An expired file reference gets one refresh for the same file and caption. Invalid references, short reads or unexpected CDN redirects are listed for review and preserve the original caption. For compatibility with the previous Pyrofork streaming path, set `MEDIA_SESSION_REUSE=0` and recreate the container. This switch does not clear wait deadlines.
 
 ## First installation
 
@@ -113,7 +130,7 @@ SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, m
 
 ## Speed and media handling
 
-- PROBE_WORKERS (1–8, default 4) limits concurrent metadata reads and ffprobe processes **per bot**. With five bots, a value of 4 allows up to 20 simultaneous probes. On a 4-vCPU, 8 GB VPS, start with 2 per bot and monitor CPU, memory and throughput. TgCrypto accelerates Pyrofork media transfers.
+- PROBE_WORKERS (1–8, default 4) limits concurrent metadata preparation and ffprobe processes **per bot**. With session reuse enabled each bot serializes its network chunk reads. With five bots, a value of 4 allows up to 20 simultaneous probes. On a 4-vCPU, 8 GB VPS, start with 2 per bot and monitor CPU, memory and throughput. TgCrypto accelerates Pyrofork media transfers.
 - EDIT_DELAY (seconds, default 0.4) is the minimum interval between successive caption edit starts on each bot. Each bot sends edits in order within its batch. Network latency, server resources and Telegram limits affect throughput. Increase the interval if you see frequent waits.
 - PROGRESS_INTERVAL (seconds, minimum 5, default 8) controls live updates. Saving progress does not wait for the next Telegram update.
 - METADATA_DELAY (seconds, default 1) spaces metadata chunk requests across all bots in this process. The first request starts immediately. Cache hits skip the wait and concurrent probes of the same file share one result. EDIT_DELAY remains independent.

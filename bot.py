@@ -27,6 +27,9 @@ DATA_DIR = Path(os.getenv('DATA_DIR', '/data'))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CHUNKS = int(os.getenv('MAX_CHUNKS', '4'))
 TIMEOUT = int(os.getenv('PROBE_TIMEOUT', '20'))
+SESSION_REUSE = os.getenv('MEDIA_SESSION_REUSE', '1').strip()
+if SESSION_REUSE not in ('0', '1'):
+    raise ValueError('MEDIA_SESSION_REUSE must be 0 or 1')
 METADATA_DELAY = float(os.getenv('METADATA_DELAY', '1'))
 if not math.isfinite(METADATA_DELAY) or METADATA_DELAY < 0:
     raise ValueError('METADATA_DELAY must be finite and >= 0')
@@ -50,6 +53,7 @@ metadata_gate = MetadataGate(store, METADATA_DELAY)
 fleet = Fleet(
     bot_tokens(os.environ['BOT_TOKEN'], os.getenv('WORKER_BOT_TOKENS', '')),
     store,
+    reuse_media=SESSION_REUSE == '1',
     api_id=int(os.environ['API_ID']),
     api_hash=os.environ['API_HASH'],
     workdir=str(DATA_DIR),
@@ -299,6 +303,7 @@ async def main():
         try:
             if app.me.id != fleet.main.bot_id or not app.me.is_bot:
                 raise RuntimeError('Main session and BOT_TOKEN belong to different accounts.')
+            LOG.info('Media session reuse %s', 'enabled' if SESSION_REUSE == '1' else 'disabled')
             await fleet.start()
             await idle()
         finally:

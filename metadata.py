@@ -5,7 +5,7 @@ import json
 import logging
 import re
 
-from pyrogram.errors import FloodWait
+from media_pool import WAITS
 
 CHUNK = 1024 * 1024
 LANGUAGES = {
@@ -162,7 +162,9 @@ def ready(data):
     )
 
 
-async def inspect_media(client, media, max_chunks=4, timeout=20, before_chunk=None, on_chunk=None):
+async def inspect_media(
+    client, media, max_chunks=4, timeout=20, before_chunk=None, on_chunk=None, read_chunk=None
+):
     """Probe 1, 2, 4 ... MiB using one stream. Queue time is outside the I/O budget."""
     size = getattr(media, 'file_size', 0) or 0
     chunks = min(max_chunks, (size - 1) // CHUNK)
@@ -171,15 +173,23 @@ async def inspect_media(client, media, max_chunks=4, timeout=20, before_chunk=No
     parts = []
     best = {}
     loop = asyncio.get_running_loop()
-    stream = client.stream_media(media.file_id, offset=0, limit=chunks)
+    stream = None if read_chunk else client.stream_media(media.file_id, offset=0, limit=chunks)
     try:
         for n in range(1, chunks + 1):
-            if before_chunk:
+            if read_chunk:
+                # Network errors and stop signals must never fall through to a
+                # filename-only result. The caller handles waits outside the budget.
+                part, elapsed = await read_chunk(n - 1, timeout)
+                timeout -= elapsed
+            elif before_chunk:
                 await before_chunk()
+            if timeout <= 0:
+                break
             start = loop.time()
             try:
                 async with asyncio.timeout(timeout):
-                    part = await anext(stream, None)
+                    if stream is not None:
+                        part = await anext(stream, None)
                     if not part:
                         break
                     parts.append(part)
@@ -191,7 +201,7 @@ async def inspect_media(client, media, max_chunks=4, timeout=20, before_chunk=No
                             return data
                         if not best or caption_details(data):
                             best = data
-            except FloodWait:
+            except WAITS:
                 raise
             except (ValueError, UnicodeError):
                 # ffprobe may have no JSON until the next chunk.
@@ -205,5 +215,6 @@ async def inspect_media(client, media, max_chunks=4, timeout=20, before_chunk=No
             if timeout <= 0:
                 break
     finally:
-        await stream.aclose()
+        if stream is not None:
+            await stream.aclose()
     return best
