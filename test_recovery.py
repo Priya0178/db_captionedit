@@ -278,8 +278,10 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Paused):
             await asyncio.wait_for(wait, 1)
         w.wait_until = 0
-        for _ in range(200):
+        for _ in range(49):
             saved.success(w)
+        self.assertEqual(saved.state(w).gap, 2)
+        saved.success(w)
         self.assertAlmostEqual(MetadataGate(self.store, 1).state(w).gap, 1.6)
 
     async def test_escalating_wait_and_shared_slowdown_after_restart(self):
@@ -353,3 +355,55 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.channel.probes)
         await editor.details(media, refresh=True)
         self.assertEqual(sum(self.channel.probes.values()), 1)
+
+    async def test_recovery_every_50_shared_and_independent_probes(self):
+        gate = MetadataGate(self.store, 1)
+        team = TeamEditor(self.fleet, self.store, metadata_gate=gate)
+        team.job = self.store.create(1, 1000)
+        team.start_phase()
+        gate.shared.gap = 16
+        for editor in team.editors:
+            gate.state(editor).gap = 2
+        for i in range(49):
+            gate.success(team.editors[i % 5])
+        self.assertIn('shared 16.00s/chunk · recovery 49/50', team.status())
+        gate.success(team.editors[4])
+        self.assertIn('shared 12.80s/chunk · recovery 0/50', team.status())
+        self.assertEqual(MetadataGate(self.store, 1).shared.gap, 12.8)
+        self.assertTrue(all(gate.state(e).clean == 10 for e in team.editors))
+        for i in range(50, 649):
+            gate.success(team.editors[i % 5])
+        self.assertGreater(gate.shared.gap, 1)
+        gate.success(team.editors[4])
+        self.assertEqual(gate.shared.gap, 1)
+        self.assertNotIn('recovery ', team.status())
+        self.assertTrue(all(gate.state(e).gap >= 1 for e in team.editors))
+
+    async def test_flood_resets_recovery_and_waiting_probes_do_not_count(self):
+        gate = MetadataGate(self.store, 1)
+        team = TeamEditor(self.fleet, self.store, metadata_gate=gate)
+        worker = team.editors[1]
+        gate.state(worker).gap = 2
+        gate.shared.gap = 16
+        for _ in range(49):
+            gate.success(worker)
+        worker.cooldown(10, 'metadata')
+        gate.success(worker)
+        self.assertEqual((gate.state(worker).clean, gate.shared.clean), (0, 0))
+        self.assertEqual((gate.state(worker).gap, gate.shared.gap), (4, 16))
+        for _ in range(49):
+            gate.success(team)
+        self.assertEqual(gate.shared.gap, 16)
+        gate.success(team)
+        self.assertEqual(gate.shared.gap, 12.8)
+        self.assertEqual(gate.state(worker).gap, 4)
+
+    async def test_cache_hit_does_not_accelerate_shared_recovery(self):
+        gate = MetadataGate(self.store, 1)
+        gate.shared.gap = 16
+        team = TeamEditor(self.fleet, self.store, metadata_gate=gate)
+        media = self.client.post(1).video
+        await team.details(media)
+        for _ in range(50):
+            await team.details(media)
+        self.assertEqual((gate.shared.gap, gate.shared.clean), (16, 1))

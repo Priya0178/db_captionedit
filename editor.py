@@ -31,6 +31,7 @@ from progress import display
 
 BATCH = 200
 VERIFY_BATCH = 10
+RECOVERY_PROBES = 50
 # Old cached heights can be relabelled. Rebuild queued captions made before the change.
 DETAILS_PREFIX = 'v2:'
 CAPTION_PREFIX = 'v5:'
@@ -186,14 +187,17 @@ class MetadataGate:
     def success(self, editor):
         if editor.wait_until > time.time():
             return
+        changed = False
         for pace in (self.state(editor), self.shared):
             if pace.gap <= self.base:
                 continue
             pace.clean += 1
-            if pace.clean >= 200:
+            if pace.clean >= RECOVERY_PROBES:
                 pace.clean = 0
                 pace.gap = max(self.base, pace.gap * 0.8)
-                self.save()
+                changed = True
+        if changed:
+            self.save()
 
 
 class Paused(Exception):
@@ -678,7 +682,10 @@ class Editor:
             text += f'\nNo verified progress for {int(now - self.last_change)}s · ETA paused'
         if self.metadata_gate:
             gate = self.metadata_gate
-            text += f'\nMetadata · shared {gate.shared.gap:.2f}s/chunk\n'
+            text += f'\nMetadata · shared {gate.shared.gap:.2f}s/chunk'
+            if gate.shared.gap > gate.base:
+                text += f' · recovery {gate.shared.clean}/{RECOVERY_PROBES}'
+            text += '\n'
             text += ' · '.join(
                 f'{e.label} {gate.state(e).gap:.2f}s' for e in getattr(self, 'editors', [self])
             )
