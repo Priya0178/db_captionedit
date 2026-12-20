@@ -189,6 +189,7 @@ class TeamEditor(Editor):
         for account in fleet.accounts[1:]:
             editor = Editor(account.client, store, account=account, **options)
             editor.stop = self.stop
+            editor.probing = self.probing
             self.editors.append(editor)
         self.rate_start = None
 

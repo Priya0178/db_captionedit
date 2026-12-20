@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from pyrogram.errors import FloodWait
 
-from editor import CAPTION_PREFIX, Editor, bold_caption, matches
+from editor import CAPTION_PREFIX, Editor, MetadataGate, Paused, bold_caption, matches
 from fleet import RECHECK, TeamEditor
 from progress import Store
 from test_fleet import CHANNEL, Channel, connect
@@ -259,3 +259,41 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((job.edited, job.failed), (0, 1))
         self.assertEqual(self.channel.edits[1], 2)
         self.assertIn('Original caption still present', self.store.issues(job))
+
+    async def test_metadata_cooldown_shared_persistent_and_stoppable(self):
+        gate = MetadataGate(self.store, 1)
+        team = TeamEditor(self.fleet, self.store, metadata_gate=gate)
+        team.editors[1].cooldown(2989, 'metadata')
+        saved = MetadataGate(self.store, 1)
+        self.assertGreater(saved.until, time.time() + 2980)
+        self.assertEqual(saved.gap, 2)
+        self.assertEqual(team.wait_until, 0)
+        wait = asyncio.create_task(saved.take(team))
+        await asyncio.sleep(0.01)
+        self.assertFalse(wait.done())
+        team.stop.set()
+        with self.assertRaises(Paused):
+            await asyncio.wait_for(wait, 1)
+        saved.until = 0
+        for _ in range(200):
+            saved.success()
+        self.assertAlmostEqual(MetadataGate(self.store, 1).gap, 1.6)
+
+    async def test_five_bots_probe_same_media_once(self):
+        team = TeamEditor(self.fleet, self.store, metadata_gate=MetadataGate(self.store, 1))
+        results = await asyncio.gather(*(e.details(e.client.post(1).video) for e in team.editors))
+        self.assertTrue(results[0])
+        self.assertEqual(len(set(results)), 1)
+        self.assertEqual(sum(self.channel.probes.values()), 1)
+        self.assertEqual(await team.details(self.client.post(1).video), results[0])
+        self.assertEqual(sum(self.channel.probes.values()), 1)
+
+    async def test_shared_chunk_spacing_and_non_metadata_wait(self):
+        gate = MetadataGate(self.store, 0.02)
+        team = TeamEditor(self.fleet, self.store, metadata_gate=gate)
+        start = time.monotonic()
+        await asyncio.gather(*(gate.take(e) for e in team.editors))
+        self.assertGreaterEqual(time.monotonic() - start, 0.078)
+        team.cooldown(5, 'edit')
+        self.assertEqual(gate.until, 0)
+        self.assertEqual(gate.gap, 0.02)

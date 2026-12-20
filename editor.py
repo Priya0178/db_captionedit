@@ -85,12 +85,74 @@ class Edit:
     reason: str | None = None
 
 
+class MetadataGate:
+    """One shared chunk schedule across all accounts, including after restart."""
+
+    def __init__(self, store, delay):
+        self.store = store
+        self.base = delay
+        row = store.db.execute(
+            'SELECT deadline, spacing FROM metadata_limits WHERE channel=?', (store.channel,)
+        ).fetchone()
+        self.until, spacing = row or (0, delay)
+        self.gap = max(delay, spacing)
+        self.last = float('-inf')
+        self.lock = asyncio.Lock()
+        self.clean = 0
+
+    def save(self):
+        with self.store.db:
+            self.store.db.execute(
+                'INSERT OR REPLACE INTO metadata_limits VALUES (?,?,?)',
+                (self.store.channel, self.until, self.gap),
+            )
+
+    def flood(self, deadline):
+        if self.until <= time.time():
+            self.gap = min(max(self.base, 16), max(2, self.gap * 2))
+        self.until = max(self.until, deadline)
+        self.clean = 0
+        self.save()
+        LOG.warning('Metadata cooldown until %.0f, shared spacing %.2fs', self.until, self.gap)
+
+    async def take(self, editor):
+        async with self.lock:
+            while True:
+                editor.check_stop()
+                remaining = max(self.until, editor.wait_until) - time.time()
+                remaining = max(remaining, self.last + self.gap - time.monotonic())
+                if remaining <= 0:
+                    self.last = time.monotonic()
+                    return
+                await editor.wait(remaining)
+
+    def success(self):
+        if self.gap <= self.base or self.until > time.time():
+            return
+        self.clean += 1
+        if self.clean >= 200:
+            self.clean = 0
+            self.gap = max(self.base, round(self.gap * 0.8, 2))
+            self.save()
+
+
 class Paused(Exception):
     pass
 
 
 class Editor:
-    def __init__(self, client, store, *, workers=4, delay=0.4, chunks=4, timeout=20, account=None):
+    def __init__(
+        self,
+        client,
+        store,
+        *,
+        workers=4,
+        delay=0.4,
+        chunks=4,
+        timeout=20,
+        account=None,
+        metadata_gate=None,
+    ):
         self.client = client
         self.store = store
         self.workers = workers
@@ -104,6 +166,7 @@ class Editor:
         self.wait_until = account.until if account else 0
         self.stats = None
         self.probing = {}
+        self.metadata_gate = metadata_gate
 
     def check_stop(self):
         if self.stop.is_set():
@@ -121,6 +184,8 @@ class Editor:
     def cooldown(self, seconds, operation='request'):
         LOG.warning('FloodWait %ss during %s', seconds, operation)
         self.wait_until = max(self.wait_until, time.time() + seconds + 1)
+        if operation == 'metadata' and self.metadata_gate:
+            self.metadata_gate.flood(self.wait_until)
         if self.account:
             self.account.defer(self.wait_until)
             if self.stats is not None:
@@ -200,6 +265,16 @@ class Editor:
             self.store.scanned(job, len(ids), files, unavailable, other_docs)
             await asyncio.sleep(0)
 
+    async def inspect(self, media):
+        gate = self.metadata_gate
+        options = {'before_chunk': lambda: gate.take(self)} if gate else {}
+        data = await self.call(
+            inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata', **options
+        )
+        if gate and data:
+            gate.success()
+        return data
+
     async def details(self, media, *, refresh=False):
         key = f'{DETAILS_PREFIX}{self.chunks}:{media.file_unique_id}' if media.file_unique_id else None
         if key:
@@ -207,12 +282,10 @@ class Editor:
             if cached is not None and not refresh:
                 return cached_quality(cached)
             if key in self.probing:
-                return await self.probing[key]
+                return await asyncio.shield(self.probing[key])
 
         async def probe():
-            data = await self.call(
-                inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata'
-            )
+            data = await self.inspect(media)
             details = caption_details(data)
             if key and details:
                 self.store.cache(key, details)
@@ -241,9 +314,7 @@ class Editor:
         if not media:
             return None
         if not video_of(message):
-            data = await self.call(
-                inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata'
-            )
+            data = await self.inspect(media)
             containers = ((data.get('format') or {}).get('format_name') or '').split(',')
             details = caption_details(data)
             if details and VIDEO_CONTAINERS.intersection(containers):
@@ -443,6 +514,11 @@ class Editor:
         text = display(job, (count - self.baseline) / elapsed if elapsed > 0 and not stalled else 0)
         if stalled:
             text += f'\nNo verified progress for {int(now - self.last_change)}s · ETA paused'
+        if self.metadata_gate:
+            gate = self.metadata_gate
+            text += f'\nMetadata · {gate.gap:.2f}s per chunk across bots'
+            if gate.until > time.time():
+                text += f' · wait {int(gate.until - time.time()) + 1}s'
         return text
 
     async def process_queue(self, job):

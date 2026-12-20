@@ -1,5 +1,7 @@
+import asyncio
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from pyrogram.errors import FloodWait
 
@@ -108,6 +110,51 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
         result = await inspect_media(client, SimpleNamespace(file_id='x', file_size=CHUNK + 1))
         self.assertEqual(result, {})
         self.assertEqual(client.calls, [(0, 1)])
+
+    async def test_incremental_probe_and_cleanup(self):
+        data = {
+            'format': {'format_name': 'matroska,webm', 'duration': '12'},
+            'streams': [{'codec_type': 'video', 'height': 720}, {'codec_type': 'audio'}],
+        }
+        media = SimpleNamespace(file_id='x', file_size=10 * CHUNK)
+        for expected in (1, 2, 4):
+            seen = []
+
+            async def stream(*args, seen=seen, **kwargs):
+                try:
+                    for n in range(4):
+                        seen.append(n)
+                        yield b'x'
+                finally:
+                    seen.append('closed')
+
+            async def probe(parts, expected=expected):
+                return data if len(parts) >= expected else {}
+
+            gate = AsyncMock()
+            with patch('metadata.probe_prefix', new=probe):
+                self.assertEqual(
+                    await inspect_media(SimpleNamespace(stream_media=stream), media, before_chunk=gate),
+                    data,
+                )
+            self.assertEqual(seen, [*range(expected), 'closed'])
+            self.assertEqual(gate.await_count, expected)
+
+    async def test_gate_wait_excluded_and_second_chunk_flood_propagates(self):
+        async def stream(*args, **kwargs):
+            yield b'x'
+            raise FloodWait(2989)
+
+        async def gate():
+            await asyncio.sleep(0.04)
+
+        with patch('metadata.probe_prefix', return_value={}), self.assertRaises(FloodWait):
+            await inspect_media(
+                SimpleNamespace(stream_media=stream),
+                SimpleNamespace(file_id='x', file_size=10 * CHUNK),
+                timeout=0.03,
+                before_chunk=gate,
+            )
 
 
 if __name__ == '__main__':

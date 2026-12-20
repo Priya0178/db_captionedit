@@ -99,6 +99,8 @@ class Store:
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS metadata_limits (
+                channel INTEGER PRIMARY KEY, deadline REAL, spacing REAL);
             CREATE TABLE IF NOT EXISTS backups (
                 chat_id INTEGER, message_id INTEGER, caption TEXT, entities TEXT,
                 PRIMARY KEY(chat_id, message_id));

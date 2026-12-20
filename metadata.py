@@ -123,44 +123,85 @@ def make_caption(name, data):
     return format_caption(name, caption_details(data))
 
 
-async def inspect_media(client, media, max_chunks=4, timeout=20):
-    """Never intentionally request a full media file, even for small files."""
+async def probe_prefix(parts):
+    proc = await asyncio.create_subprocess_exec(
+        'ffprobe',
+        '-v',
+        'error',
+        '-show_streams',
+        '-show_format',
+        '-of',
+        'json',
+        'pipe:0',
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        output, _ = await proc.communicate(b''.join(parts))
+        return json.loads(output)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+def ready(data):
+    # Restrict early exit to header-based containers. Transport streams can
+    # expose more tracks later in the prefix.
+    fmt = data.get('format') or {}
+    if not {'matroska', 'webm', 'mov', 'mp4'}.intersection(fmt.get('format_name', '').split(',')):
+        return False
+    streams = data.get('streams') or []
+    return any(t.get('codec_type') == 'audio' for t in streams) and any(
+        t.get('codec_type') == 'video'
+        and t.get('height')
+        and not (t.get('disposition') or {}).get('attached_pic')
+        and duration_text(fmt.get('duration'), t.get('duration')) != 'None'
+        for t in streams
+    )
+
+
+async def inspect_media(client, media, max_chunks=4, timeout=20, before_chunk=None):
+    """Probe 1, 2, 4 ... MiB using one stream. Queue time is outside the I/O budget."""
     size = getattr(media, 'file_size', 0) or 0
     chunks = min(max_chunks, (size - 1) // CHUNK)
     if chunks < 1:
         return {}
-
-    async def run():
-        parts = []
-        async for part in client.stream_media(media.file_id, offset=0, limit=chunks):
-            parts.append(part)
-        if not parts:
-            return {}
-        proc = await asyncio.create_subprocess_exec(
-            'ffprobe',
-            '-v',
-            'error',
-            '-show_streams',
-            '-show_format',
-            '-of',
-            'json',
-            'pipe:0',
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            output, _ = await proc.communicate(b''.join(parts))
-            return json.loads(output)
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-
+    parts = []
+    best = {}
+    loop = asyncio.get_running_loop()
+    stream = client.stream_media(media.file_id, offset=0, limit=chunks)
     try:
-        return await asyncio.wait_for(run(), timeout)
-    except FloodWait:
-        raise
-    except Exception as exc:
-        logging.getLogger(__name__).debug('Metadata unavailable: %s', type(exc).__name__, exc_info=True)
-        return {}
+        for n in range(1, chunks + 1):
+            if before_chunk:
+                await before_chunk()
+            start = loop.time()
+            try:
+                async with asyncio.timeout(timeout):
+                    part = await anext(stream, None)
+                    if not part:
+                        break
+                    parts.append(part)
+                    if n == chunks or not (n & (n - 1)):
+                        data = await probe_prefix(parts)
+                        if ready(data):
+                            return data
+                        if not best or caption_details(data):
+                            best = data
+            except FloodWait:
+                raise
+            except (ValueError, UnicodeError):
+                # ffprobe may have no JSON until the next chunk.
+                pass
+            except Exception as exc:
+                logging.getLogger(__name__).debug(
+                    'Metadata unavailable: %s', type(exc).__name__, exc_info=True
+                )
+                break
+            timeout -= loop.time() - start
+            if timeout <= 0:
+                break
+    finally:
+        await stream.aclose()
+    return best

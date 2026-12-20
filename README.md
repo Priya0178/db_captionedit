@@ -17,6 +17,7 @@ WORKER_BOT_TOKENS=TOKEN_2,TOKEN_3,TOKEN_4,TOKEN_5
 EDIT_DELAY=0.4
 PROBE_WORKERS=2
 MAX_CHUNKS=4
+METADATA_DELAY=1
 PROGRESS_INTERVAL=8
 ```
 
@@ -115,6 +116,9 @@ SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, m
 - PROBE_WORKERS (1–8, default 4) limits concurrent metadata reads and ffprobe processes **per bot**. With five bots, a value of 4 allows up to 20 simultaneous probes. On a 4-vCPU, 8 GB VPS, start with 2 per bot and monitor CPU, memory and throughput. TgCrypto accelerates Pyrofork media transfers.
 - EDIT_DELAY (seconds, default 0.4) is the minimum interval between successive caption edit starts on each bot. Each bot sends edits in order within its batch. Network latency, server resources and Telegram limits affect throughput. Increase the interval if you see frequent waits.
 - PROGRESS_INTERVAL (seconds, minimum 5, default 8) controls live updates. Saving progress does not wait for the next Telegram update.
+- METADATA_DELAY (seconds, default 1) spaces metadata chunk requests across all bots in this process. The first request starts immediately. Cache hits skip the wait and concurrent probes of the same file share one result. EDIT_DELAY remains independent.
+- The first probe uses 1 MiB. For MKV/WebM and MP4/MOV, the bot can stop once video height, duration and an audio stream are present. Otherwise it extends the same prefix up to MAX_CHUNKS. Track tags can still be missing. PROBE_TIMEOUT excludes pacing and cooldown waits.
+- A metadata FloodWait pauses new metadata requests across the fleet for the reported wait plus a safety second. The affected account also observes its own wait. The shared gap doubles (up to 16 seconds for standard settings) and eases by 20% after 200 successful probes, down to the configured minimum. The cooldown and gap persist in SQLite. Check /status for the shared delay. Setting METADATA_DELAY to zero disables initial spacing but keeps FloodWait handling.
 - MAX_CHUNKS (1–8, default 4) caps the prefix read in memory, in MiB. The bot requests fewer bytes than the known file size and skips probing files at or below 1 MiB or with unknown size. PROBE_TIMEOUT defaults to 20 seconds. Successful details are cached by file unique ID and chunk limit. No media files are stored on the VPS.
 - The bot skips an identical caption when its full text is already bold. Matching plain text is updated to bold.
 

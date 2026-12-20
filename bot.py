@@ -12,7 +12,7 @@ from pyrogram import filters, idle
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified
 
-from editor import Editor, Paused
+from editor import Editor, MetadataGate, Paused
 from fleet import RECHECK, Fleet, TeamEditor, bot_tokens
 from progress import Store, display
 
@@ -27,6 +27,9 @@ DATA_DIR = Path(os.getenv('DATA_DIR', '/data'))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CHUNKS = int(os.getenv('MAX_CHUNKS', '4'))
 TIMEOUT = int(os.getenv('PROBE_TIMEOUT', '20'))
+METADATA_DELAY = float(os.getenv('METADATA_DELAY', '1'))
+if not math.isfinite(METADATA_DELAY) or METADATA_DELAY < 0:
+    raise ValueError('METADATA_DELAY must be finite and >= 0')
 DELAY = float(os.getenv('EDIT_DELAY', '0.4'))
 WORKERS = int(os.getenv('PROBE_WORKERS', '4'))
 INTERVAL = int(os.getenv('PROGRESS_INTERVAL', '8'))
@@ -43,6 +46,7 @@ if not (
         'PROBE_WORKERS (1-8) and PROGRESS_INTERVAL (>=5)'
     )
 store = Store(DATA_DIR, CHANNEL_ID)
+metadata_gate = MetadataGate(store, METADATA_DELAY)
 fleet = Fleet(
     bot_tokens(os.environ['BOT_TOKEN'], os.getenv('WORKER_BOT_TOKENS', '')),
     store,
@@ -275,7 +279,13 @@ async def handle(client, message):
             ):
                 return await message.reply_text(f'This range is paused. Use /resume {previous.id}.')
             job = store.create(first, last)
-    options = {'workers': WORKERS, 'delay': DELAY, 'chunks': CHUNKS, 'timeout': TIMEOUT}
+    options = {
+        'metadata_gate': metadata_gate,
+        'workers': WORKERS,
+        'delay': DELAY,
+        'chunks': CHUNKS,
+        'timeout': TIMEOUT,
+    }
     active = (
         TeamEditor(fleet, store, **options)
         if multi
