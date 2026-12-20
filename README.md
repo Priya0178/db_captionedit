@@ -14,25 +14,11 @@ Keep the same project directory, Compose project name and data volume. If a task
 
 ```dotenv
 WORKER_BOT_TOKENS=TOKEN_2,TOKEN_3,TOKEN_4,TOKEN_5
-EDIT_DELAY=3
-CHANNEL_EDIT_DELAY=1
-CHANNEL_REQUEST_DELAY=0.15
-PROBE_WORKERS=1
+EDIT_DELAY=0.4
+PROBE_WORKERS=2
 MAX_CHUNKS=4
-PROGRESS_INTERVAL=60
+PROGRESS_INTERVAL=8
 ```
-
-Existing values in `.env` override the new defaults. Update them before rebuilding if your bots hit frequent waits. Keep the existing API credentials and Docker volume. Use one process per channel.
-
-## Recover a paused bulk task
-
-1. Send `/stop` and confirm `Paused` with `/status 13`. Use the actual task number in place of 13. When upgrading, take a backup of the existing data volume while the container is stopped. Rebuild in the same project directory.
-2. Check `/bots` after Telegram's wait expires. Workers that start during a wait recheck their permissions during an active job after their own deadline.
-3. For an original task with unconfirmed edits, run `/repair 13` once and wait for its result. It reads only failed verification IDs with a saved target, without streaming media or writing to the channel. It verifies the file identity and exact text. Already correct posts move from Failed to Unchanged. Filename-only matches remain listed for metadata review.
-4. Captions matching the stored target but lacking bold formatting, and old captions matching the original backup, return to Pending. The pending count can increase. Changed, missing or replaced posts stay on the issue list. The original task ID and scan checkpoint remain intact.
-5. Send `/resume 13` to process the saved queue. The worker checks queued repairs against the current media and caption again before writing. Review `/issues 13` for remaining failures. Do not start a new `/apply` for the same range.
-
-`/recheck 13` only reconciles confirmed matches in the local database. Use `/repair 13` to include the safe requeue step. Both commands require a paused or errored original task with no issue retry in progress. Both can be interrupted with `/stop` and repeated. Neither changes channel captions. After the original queue finishes, an individual `/retry 13 245` explicitly targets the current post, so review its content first.
 
 ## First installation
 
@@ -84,13 +70,11 @@ The quality label uses the video height, including cached heights. It does not r
 | /status | Show the current or most recently updated job, even after a restart. |
 | /issues | Show the running task’s issues or the newest created task’s list when idle. |
 | /issues 1 | Show Task #1 only. |
-| /recheck 1 | Verify stored failures against current posts and reconcile already correct captions. |
-| /repair 1 | Recheck and queue eligible repairs while paused. Use /resume 1 to send edits. |
 | /retry 1 123 | Recheck just message 123 on Task #1’s open list. |
 | /retry 1 | Recheck all open issues for Task #1. |
 | /issues 5 2 | Show page 2 for task #5. |
 | /stop | Pause safely. An in-flight request may finish. |
-| /resume | Continue the latest job from its saved queue. If only failures remain, retry eligible files and leave protected caption changes for review. |
+| /resume | Continue the latest job from its saved queue. If only failures remain, retry those files. |
 | /status 5 | Look up task #5, including an older task. |
 | /resume 5 | Resume task #5. Only one job can run at a time. |
 
@@ -106,7 +90,7 @@ Use /stop to pause a retry and /resume 1 to continue that retry after a restart.
 
 ## Checking missed captions
 
-The bot retries missing or empty IDs twice in smaller requests containing just those IDs. It verifies writes by reading the posts back from the channel in groups of up to 10, so progress can lag slightly. If verification sees the previous text or incomplete formatting, it waits a second and checks again before resending at most once. A timeout or Telegram server error during a write triggers a read-back before a resend. A message can have multiple bold spans. Verification requires the exact caption and bold coverage of all non-whitespace characters, with Telegram UTF-16 offsets. A different file or a new caption from another admin stops the automatic retry.
+The bot retries missing or empty IDs twice in smaller requests containing just those IDs. It verifies writes by reading the posts back from the channel in groups of up to 10, so progress can lag slightly. If the old caption remains, it retries the edit once and checks again. A different file or a new caption from another admin stops the automatic retry.
 
 - **Edited** means the expected caption and bold formatting were confirmed on the same media after sending an edit.
 - **Unchanged** means the requested bold caption was already present, or Telegram reported no change and a fresh read confirmed it.
@@ -128,12 +112,9 @@ SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, m
 
 ## Speed and media handling
 
-- PROBE_WORKERS (1–8, default 1) limits concurrent metadata reads and ffprobe processes **per bot**. With five bots, a value of 4 allows up to 20 simultaneous probes. On a 4-vCPU, 8 GB VPS, start with 1 per bot and monitor CPU, memory and throughput. TgCrypto accelerates Pyrofork media transfers.
-- EDIT_DELAY (seconds, default 3) is the minimum interval between successive caption edit starts on each bot. Each bot sends edits in order within its batch. Network latency, server resources and Telegram limits affect throughput. Increase the interval if you see frequent waits.
-- CHANNEL_EDIT_DELAY (default 1 second) spaces caption writes across all accounts in this process. CHANNEL_REQUEST_DELAY (default 0.15 seconds) spaces the starts of batch reads, metadata probes, verification reads and caption edits. A probe can make several internal Telegram requests. The limiter does not count individual chunks, authentication, health checks or private admin commands.
-- On a reported FloodWait, the affected bot observes the Telegram deadline plus a one-second margin. The shared intervals increase by 50% up to four times the base. After 50 confirmed edits without another wait the multiplier drops by 20% toward 1. Each affected worker also backs off its own edit interval. The limits are starting values. They cannot guarantee zero waits.
-- Progress updates skip the main bot's active cooldown. Use `/status` to inspect a task. Logs identify the operation that received a FloodWait. SQLite stores wait deadlines and job counters across restarts. An expired startup wait triggers a permission check before the worker takes new IDs. A failed permission check keeps that worker out of the queue.
-- PROGRESS_INTERVAL (seconds, minimum 5, default 60) controls live updates. Saving progress does not wait for the next Telegram update.
+- PROBE_WORKERS (1–8, default 4) limits concurrent metadata reads and ffprobe processes **per bot**. With five bots, a value of 4 allows up to 20 simultaneous probes. On a 4-vCPU, 8 GB VPS, start with 2 per bot and monitor CPU, memory and throughput. TgCrypto accelerates Pyrofork media transfers.
+- EDIT_DELAY (seconds, default 0.4) is the minimum interval between successive caption edit starts on each bot. Each bot sends edits in order within its batch. Network latency, server resources and Telegram limits affect throughput. Increase the interval if you see frequent waits.
+- PROGRESS_INTERVAL (seconds, minimum 5, default 8) controls live updates. Saving progress does not wait for the next Telegram update.
 - MAX_CHUNKS (1–8, default 4) caps the prefix read in memory, in MiB. The bot requests fewer bytes than the known file size and skips probing files at or below 1 MiB or with unknown size. PROBE_TIMEOUT defaults to 20 seconds. Successful details are cached by file unique ID and chunk limit. No media files are stored on the VPS.
 - The bot skips an identical caption when its full text is already bold. Matching plain text is updated to bold.
 

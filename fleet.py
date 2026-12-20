@@ -16,7 +16,6 @@ from editor import BATCH, Editor, Paused, video_of
 from progress import Store
 
 LOG = logging.getLogger(__name__)
-RECHECK = 'Recheck after wait'
 
 
 def bot_tokens(main, workers):
@@ -53,7 +52,7 @@ class Account:
     async def check(self, mid=None):
         """Refresh permissions and optionally compare a video without editing it."""
         if not self.client.is_initialized:
-            if not self.error or self.error in ('Starting', RECHECK):
+            if not self.error or self.error == 'Starting':
                 self.error = 'Offline'
             return
         if self.client.me.id != self.bot_id or not self.client.me.is_bot:
@@ -61,7 +60,7 @@ class Account:
             return
         if self.until > time.time():
             if self.error == 'Starting':
-                self.error = RECHECK
+                self.error = 'Recheck after wait'
             return
 
         async def read_video():
@@ -96,7 +95,7 @@ class Account:
                     return media.file_unique_id
         except FloodWait as exc:
             self.defer(time.time() + exc.value + 1)
-            self.error = RECHECK
+            self.error = 'Recheck after wait'
         except Exception as exc:  # noqa: BLE001 - isolate each client and redact Telegram errors
             self.error = type(exc).__name__
 
@@ -204,10 +203,6 @@ class TeamEditor(Editor):
             key = str(account.bot_id)
             stats = previous.get(key, {'checked': 0, 'edited': 0, 'floods': 0, 'last_id': None})
             stats.setdefault('scanned', 0)
-            # Old checkpoints have a flood count but no adaptive interval.
-            initial = 2.0 if stats['floods'] >= 5 else self.delay
-            editor.interval = max(editor.delay, stats.get('interval', initial))
-            stats['interval'] = editor.interval
             stats.update(label=account.label, error=account.error, until=account.until, speed=0.0)
             job.bots[key] = stats
             editor.job = job
@@ -229,31 +224,12 @@ class TeamEditor(Editor):
         self.update_rates()
         return super().status()
 
-    async def recover(self, editor):
-        account = editor.account
-        if account.error != RECHECK or account.until > time.time():
-            return
-        await account.check()
-        editor.wait_until = max(editor.wait_until, account.until)
-        if account.error == RECHECK and account.until > time.time():
-            editor.stats['floods'] += 1
-            editor.stats['operation'] = 'permission check'
-        editor.stats.update(error=account.error, until=editor.wait_until)
-        self.store.save(self.job)
-        LOG.info('%s permission recheck · %s', account.label, account.error or 'ready')
-
-    async def recover_due(self):
-        due = [e for e in self.editors if e.account.error == RECHECK and e.wait_until <= time.time()]
-        if due:
-            await asyncio.gather(*(self.recover(e) for e in due))
-
     def scanners(self):
         now = time.time()
         return [e for e in self.editors if not e.account.error and e.wait_until <= now]
 
     async def scan_window(self, start, last):
         # Keep only one bounded window in memory. Commit it as one contiguous checkpoint.
-        await self.recover_due()
         width = BATCH * max(1, len(self.scanners()))
         ids = list(range(start, min(start + width, last + 1)))
         counts = Counter()
@@ -307,10 +283,7 @@ class TeamEditor(Editor):
         try:
             while self.store.batch(job, 1):
                 self.check_stop()
-                await self.recover_due()
-                available = [e for e in self.editors if e.account.error in ('', RECHECK)]
-                now = time.time()
-                available.sort(key=lambda e: max(now, e.wait_until))
+                available = [e for e in self.editors if not e.account.error]
                 if not available:
                     raise ConnectionError('No editing bots available. Check /bots before /resume.')
                 await self.dispatch(job, available)
@@ -324,36 +297,15 @@ class TeamEditor(Editor):
             raise RuntimeError('Pending IDs exceed saved task count')
         base, extra = divmod(total - done, len(available))
         cursor = 0
-        remaining = total - done
-        drained = asyncio.Event()
 
         async def consume(editor, width):
-            nonlocal cursor, remaining
-            # A waiting worker reserves no IDs. It may rejoin this same dispatch
-            # even if another bot is still busy with a long batch.
-            while editor.account.error == RECHECK or editor.wait_until > time.time():
-                if self.stop.is_set() or drained.is_set():
-                    return
-                wait = editor.wait_until - time.time()
-                if wait > 0:
-                    try:
-                        await asyncio.wait_for(drained.wait(), min(1.0, wait))
-                    except TimeoutError:
-                        pass
-                else:
-                    await self.recover(editor)
-                    if editor.account.error not in ('', RECHECK):
-                        return
+            nonlocal cursor
             while not self.stop.is_set():
                 # All tasks run on one event loop. No await between selecting and reserving rows.
                 rows = self.store.batch(job, width, after=cursor)
                 if not rows:
-                    drained.set()
                     return
                 cursor = rows[-1][0]
-                remaining -= len(rows)
-                if remaining <= 0:
-                    drained.set()
                 try:
                     # Re-fetch through the assigned account. Telegram file IDs are account-specific.
                     await editor.edit_batch(rows)
@@ -365,6 +317,6 @@ class TeamEditor(Editor):
 
         async with asyncio.TaskGroup() as group:
             for index, editor in enumerate(available):
-                width = min(BATCH, 20 if self.pacer else BATCH, base + int(index < extra))
+                width = min(BATCH, base + int(index < extra))
                 if width:
                     group.create_task(consume(editor, width))
