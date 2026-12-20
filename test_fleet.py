@@ -319,6 +319,8 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
             'CHANNEL_ID': str(CHANNEL),
             'DATA_DIR': str(self.path / 'controller'),
             'EDIT_DELAY': '0',
+            'CHANNEL_EDIT_DELAY': '0',
+            'CHANNEL_REQUEST_DELAY': '0',
         }
         spec = spec_from_file_location('controller', Path(__file__).with_name('bot.py'))
         bot = module_from_spec(spec)
@@ -381,6 +383,10 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('Stopping', await command('stop'))
             await bot.task
             self.assertIn('Paused', await command('status'))
+            self.assertIn('Use /repair', await command('repair xyz'))
+            self.assertIn('No channel edits', await command('recheck 1'))
+            self.assertIn('Queued for resume 0', await command('repair 1'))
+            self.assertFalse(self.channel.edits)
             self.assertIn('Completed', await command('resume 1'))
             self.assertIn('W4', await command('status'))
             self.assertIn('/retry 1 5', await command('issues 1'))
@@ -390,6 +396,10 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('Resolved 1', await command('retry 1 5'))
             self.assertIn('0 open issues', await command('issues 1'))
             self.assertEqual(self.channel.edits[5], 2)
+            waiting = SimpleNamespace(wait_until=time.time() + 292, status=None)
+            progress = SimpleNamespace(edit_text=AsyncMock())
+            self.assertGreater(await bot.update(progress, waiting), 290)
+            progress.edit_text.assert_not_awaited()
             bot.fleet.main.client.get_chat_member = AsyncMock(side_effect=ChatAdminRequired)
             self.assertIn('4/5 ready', await command('bots'))
             self.assertIn('Main bot unavailable', await command('apply 1 10'))

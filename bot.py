@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import os
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -11,8 +12,8 @@ from pyrogram import filters, idle
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified
 
-from editor import Editor, Paused
-from fleet import Fleet, TeamEditor, bot_tokens
+from editor import ChannelPacer, Editor, Paused
+from fleet import RECHECK, Fleet, TeamEditor, bot_tokens
 from progress import Store, display
 
 load_dotenv()
@@ -26,20 +27,23 @@ DATA_DIR = Path(os.getenv('DATA_DIR', '/data'))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CHUNKS = int(os.getenv('MAX_CHUNKS', '4'))
 TIMEOUT = int(os.getenv('PROBE_TIMEOUT', '20'))
-DELAY = float(os.getenv('EDIT_DELAY', '0.4'))
-WORKERS = int(os.getenv('PROBE_WORKERS', '4'))
-INTERVAL = int(os.getenv('PROGRESS_INTERVAL', '8'))
+DELAY = float(os.getenv('EDIT_DELAY', '3'))
+EDIT_GAP = float(os.getenv('CHANNEL_EDIT_DELAY', '1'))
+REQUEST_GAP = float(os.getenv('CHANNEL_REQUEST_DELAY', '0.15'))
+WORKERS = int(os.getenv('PROBE_WORKERS', '1'))
+INTERVAL = int(os.getenv('PROGRESS_INTERVAL', '60'))
 if not (
     1 <= CHUNKS <= 8
     and TIMEOUT >= 1
     and math.isfinite(DELAY)
     and DELAY >= 0
+    and all(math.isfinite(gap) and gap >= 0 for gap in (REQUEST_GAP, EDIT_GAP))
     and 1 <= WORKERS <= 8
     and INTERVAL >= 5
 ):
     raise ValueError(
         'Check MAX_CHUNKS (1-8), PROBE_TIMEOUT (>=1), EDIT_DELAY (>=0), '
-        'PROBE_WORKERS (1-8) and PROGRESS_INTERVAL (>=5)'
+        'CHANNEL_REQUEST_DELAY and CHANNEL_EDIT_DELAY (>=0), PROBE_WORKERS (1-8) and PROGRESS_INTERVAL (>=5)'
     )
 store = Store(DATA_DIR, CHANNEL_ID)
 fleet = Fleet(
@@ -52,6 +56,7 @@ fleet = Fleet(
     sleep_threshold=0,
 )
 app = fleet.main.client
+pacer = ChannelPacer(REQUEST_GAP, EDIT_GAP)
 admin = filters.private & filters.user(ADMINS)
 plain = {'parse_mode': ParseMode.DISABLED, 'disable_web_page_preview': True}
 active = None
@@ -62,6 +67,8 @@ HELP = """🎬 Channel caption editor
 /bots [VIDEO_ID] — check all bots and optionally read a post without edits
 /status — latest saved progress, per-bot stats and links
 /issues [task] [page] — open issues for one task
+/repair TASK_ID — verify and queue safe repairs for /resume
+/recheck TASK_ID — verify failed captions while paused without editing
 /retry TASK_ID — recheck all open issues for that task
 /retry TASK_ID MESSAGE_ID — recheck just that post
 /stop — pause safely
@@ -71,6 +78,10 @@ Use inclusive message IDs, for example /preview 1 20."""
 
 
 async def update(status, editor):
+    # A progress update is also a Telegram edit. Never keep extending a cooldown.
+    remaining = editor.wait_until - time.time()
+    if remaining > 0:
+        return math.ceil(remaining)
     try:
         text = editor.status()
         job = editor.job
@@ -80,7 +91,7 @@ async def update(status, editor):
     except MessageNotModified:
         pass
     except FloodWait as exc:
-        editor.cooldown(exc.value)
+        editor.cooldown(exc.value, 'status')
         return exc.value + 1
     except Exception:
         LOG.warning('Progress message unavailable. Use /status.', exc_info=True)
@@ -94,9 +105,17 @@ async def report(status, editor):
         pause = await update(status, editor)
 
 
-async def execute(editor, request, job, preview):
+async def execute(editor, request, job, preview, *, recheck=False):
     global active
     try:
+        if recheck:
+            status = await request.reply_text(f'Checking Task #{job.id} failures · No channel edits')
+            try:
+                text = await editor.recheck(job, repair=recheck == 'repair')
+            except Paused:
+                text = f'Recheck stopped. Saved results are safe. /status {job.id}'
+            await status.edit_text(text, **plain)
+            return
         if preview:
             status = await request.reply_text('Finding up to 3 video files…')
             try:
@@ -137,7 +156,19 @@ def number(args):
 @app.on_message(
     admin
     & filters.command(
-        ['preview', 'apply', 'resume', 'status', 'issues', 'retry', 'stop', 'start', 'bots']
+        [
+            'preview',
+            'apply',
+            'resume',
+            'status',
+            'issues',
+            'retry',
+            'recheck',
+            'repair',
+            'stop',
+            'start',
+            'bots',
+        ]
     )
 )
 async def handle(client, message):
@@ -191,9 +222,26 @@ async def handle(client, message):
     if multi:
         if not fleet.ready or fleet.check_lock.locked():
             return await message.reply_text('Checking bots. Use /bots in a moment.')
+        if fleet.main.error == RECHECK and fleet.main.until <= time.time():
+            await fleet.check()
+            if active or not fleet.ready:
+                return await message.reply_text('Check /status before starting a task.')
         if fleet.main.error:
             return await message.reply_text(f'Main bot unavailable ({fleet.main.error}). Check /bots.')
     preview = None
+    if command in ('recheck', 'repair'):
+        try:
+            task_id = number(args)
+        except ValueError:
+            task_id = None
+        if not task_id or not (job := store.load(task_id)):
+            return await message.reply_text(f'Use /{command} TASK_ID for an existing task.')
+        if job.retry_total or job.state not in ('paused', 'errors'):
+            return await message.reply_text('Pause the original task before rechecking.')
+        active = Editor(client, store, account=fleet.main, pacer=pacer)
+        active.wait_until = max(active.wait_until, job.wait_until)
+        task = asyncio.create_task(execute(active, message, job, None, recheck=command))
+        return
     if command == 'retry':
         try:
             if len(args) not in (1, 2):
@@ -231,8 +279,12 @@ async def handle(client, message):
             ):
                 return await message.reply_text(f'This range is paused. Use /resume {previous.id}.')
             job = store.create(first, last)
-    options = {'workers': WORKERS, 'delay': DELAY, 'chunks': CHUNKS, 'timeout': TIMEOUT}
-    active = TeamEditor(fleet, store, **options) if multi else Editor(client, store, **options)
+    options = {'pacer': pacer, 'workers': WORKERS, 'delay': DELAY, 'chunks': CHUNKS, 'timeout': TIMEOUT}
+    active = (
+        TeamEditor(fleet, store, **options)
+        if multi
+        else Editor(client, store, account=fleet.main, **options)
+    )
     task = asyncio.create_task(execute(active, message, job, preview))
 
 

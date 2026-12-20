@@ -223,6 +223,8 @@ class IssueTests(unittest.IsolatedAsyncioTestCase):
             'CHANNEL_ID': str(CHANNEL),
             'DATA_DIR': str(self.path),
             'EDIT_DELAY': '0',
+            'CHANNEL_EDIT_DELAY': '0',
+            'CHANNEL_REQUEST_DELAY': '0',
         }
         with patch.dict(os.environ, env):
             spec.loader.exec_module(bot)
