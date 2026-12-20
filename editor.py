@@ -85,55 +85,106 @@ class Edit:
     reason: str | None = None
 
 
+@dataclass
+class Pace:
+    gap: float
+    last_flood: float = 0
+    strikes: int = 0
+    clean: int = 0
+    last: float = float('-inf')
+
+
 class MetadataGate:
-    """One shared chunk schedule across all accounts, including after restart."""
+    """Fair shared chunk spacing with independent account cooldowns."""
 
     def __init__(self, store, delay):
         self.store = store
         self.base = delay
-        row = store.db.execute(
-            'SELECT deadline, spacing FROM metadata_limits WHERE channel=?', (store.channel,)
-        ).fetchone()
-        self.until, spacing = row or (0, delay)
-        self.gap = max(delay, spacing)
-        self.last = float('-inf')
         self.lock = asyncio.Lock()
-        self.clean = 0
+        self.states = {
+            bot: Pace(max(delay, gap), when, strikes)
+            for bot, gap, when, strikes in store.db.execute(
+                'SELECT bot, spacing, flooded, strikes FROM metadata_pacing WHERE channel=?',
+                (store.channel,),
+            )
+        }
+        # Older releases saved each affected account deadline in bot_waits too.
+        # Preserve previous spacing without copying one account's wait to other bots.
+        if -1 not in self.states:
+            row = store.db.execute(
+                'SELECT spacing FROM metadata_limits WHERE channel=?', (store.channel,)
+            ).fetchone()
+            self.states[-1] = Pace(max(delay, row[0]) if row else delay)
+        self.shared = self.states[-1]
+
+    def state(self, editor):
+        key = editor.account.bot_id if editor.account else 0
+        return self.states.setdefault(key, Pace(self.base))
 
     def save(self):
         with self.store.db:
-            self.store.db.execute(
-                'INSERT OR REPLACE INTO metadata_limits VALUES (?,?,?)',
-                (self.store.channel, self.until, self.gap),
+            self.store.db.executemany(
+                'INSERT OR REPLACE INTO metadata_pacing VALUES (?,?,?,?,?)',
+                [
+                    (self.store.channel, k, p.gap, p.last_flood, p.strikes)
+                    for k, p in self.states.items()
+                ],
             )
 
-    def flood(self, deadline):
-        if self.until <= time.time():
-            self.gap = min(max(self.base, 16), max(2, self.gap * 2))
-        self.until = max(self.until, deadline)
-        self.clean = 0
+    def flood(self, editor, seconds):
+        now = time.time()
+        local = self.state(editor)
+        for pace in (local, self.shared):
+            pace.strikes = pace.strikes + 1 if pace.last_flood and now - pace.last_flood <= 3600 else 1
+            pace.last_flood = now
+            pace.clean = 0
+            if pace is local or pace.strikes >= 2:
+                pace.gap = min(max(self.base, 30 if pace is local else 16), max(2, pace.gap * 2))
+        buffer = min(60, max(2, int(seconds * 0.1), 2 ** min(local.strikes, 6)))
         self.save()
-        LOG.warning('Metadata cooldown until %.0f, shared spacing %.2fs', self.until, self.gap)
+        LOG.warning(
+            '%s metadata wait=%ss buffer=%ss recent=%d local=%.2fs shared=%.2fs',
+            editor.label,
+            seconds,
+            buffer,
+            local.strikes,
+            local.gap,
+            self.shared.gap,
+        )
+        return buffer
 
     async def take(self, editor):
-        async with self.lock:
-            while True:
-                editor.check_stop()
-                remaining = max(self.until, editor.wait_until) - time.time()
-                remaining = max(remaining, self.last + self.gap - time.monotonic())
-                if remaining <= 0:
-                    self.last = time.monotonic()
-                    return
+        local = self.state(editor)
+        while True:
+            editor.check_stop()
+            # Never sleep on a private deadline while holding the fleet lock.
+            remaining = max(editor.wait_until - time.time(), local.last + local.gap - time.monotonic())
+            if remaining > 0:
                 await editor.wait(remaining)
+                continue
+            async with self.lock:
+                while True:
+                    editor.check_stop()
+                    now = time.monotonic()
+                    if editor.wait_until > time.time() or local.last + local.gap > now:
+                        break
+                    remaining = self.shared.last + self.shared.gap - now
+                    if remaining <= 0:
+                        self.shared.last = local.last = now
+                        return
+                    await editor.wait(remaining)
 
-    def success(self):
-        if self.gap <= self.base or self.until > time.time():
+    def success(self, editor):
+        if editor.wait_until > time.time():
             return
-        self.clean += 1
-        if self.clean >= 200:
-            self.clean = 0
-            self.gap = max(self.base, round(self.gap * 0.8, 2))
-            self.save()
+        for pace in (self.state(editor), self.shared):
+            if pace.gap <= self.base:
+                continue
+            pace.clean += 1
+            if pace.clean >= 200:
+                pace.clean = 0
+                pace.gap = max(self.base, pace.gap * 0.8)
+                self.save()
 
 
 class Paused(Exception):
@@ -163,6 +214,7 @@ class Editor:
         self.job = None
         self.next_edit = 0
         self.account = account
+        self.label = account.label if account else 'Main'
         self.wait_until = account.until if account else 0
         self.stats = None
         self.probing = {}
@@ -182,10 +234,11 @@ class Editor:
             raise Paused
 
     def cooldown(self, seconds, operation='request'):
-        LOG.warning('FloodWait %ss during %s', seconds, operation)
-        self.wait_until = max(self.wait_until, time.time() + seconds + 1)
+        LOG.warning('%s FloodWait %ss during %s', self.label, seconds, operation)
+        buffer = 1
         if operation == 'metadata' and self.metadata_gate:
-            self.metadata_gate.flood(self.wait_until)
+            buffer = self.metadata_gate.flood(self, seconds)
+        self.wait_until = max(self.wait_until, time.time() + seconds + buffer)
         if self.account:
             self.account.defer(self.wait_until)
             if self.stats is not None:
@@ -267,18 +320,48 @@ class Editor:
 
     async def inspect(self, media):
         gate = self.metadata_gate
-        options = {'before_chunk': lambda: gate.take(self)} if gate else {}
-        data = await self.call(
-            inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata', **options
-        )
+
+        async def attempt():
+            count = 0
+
+            def received():
+                nonlocal count
+                count += 1
+
+            try:
+                result = await inspect_media(
+                    self.client,
+                    media,
+                    self.chunks,
+                    self.timeout,
+                    before_chunk=lambda: gate.take(self),
+                    on_chunk=received,
+                )
+            except FloodWait as exc:
+                LOG.warning(
+                    '%s metadata chunks=%d/%d FloodWait=%ss', self.label, count, self.chunks, exc.value
+                )
+                raise
+            LOG.info('%s metadata chunks=%d/%d', self.label, count, self.chunks)
+            return result
+
+        if not gate:
+            return await self.call(
+                inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata'
+            )
+        data = await self.call(attempt, operation='metadata')
         if gate and data:
-            gate.success()
+            gate.success(self)
         return data
 
     async def details(self, media, *, refresh=False):
         key = f'{DETAILS_PREFIX}{self.chunks}:{media.file_unique_id}' if media.file_unique_id else None
         if key:
             cached = self.store.cached(key)
+            if cached is None and not refresh and self.chunks < 8:
+                # A larger previous probe budget is reusable when reducing traffic.
+                keys = [f'{DETAILS_PREFIX}{n}:{media.file_unique_id}' for n in range(self.chunks + 1, 9)]
+                cached = self.store.cached_larger(keys)
             if cached is not None and not refresh:
                 return cached_quality(cached)
             if key in self.probing:
@@ -516,9 +599,12 @@ class Editor:
             text += f'\nNo verified progress for {int(now - self.last_change)}s · ETA paused'
         if self.metadata_gate:
             gate = self.metadata_gate
-            text += f'\nMetadata · {gate.gap:.2f}s per chunk across bots'
-            if gate.until > time.time():
-                text += f' · wait {int(gate.until - time.time()) + 1}s'
+            text += f'\nMetadata · shared {gate.shared.gap:.2f}s/chunk\n'
+            text += ' · '.join(
+                f'{e.label} {gate.state(e).gap:.2f}s' for e in getattr(self, 'editors', [self])
+            )
+            if not self.stats and self.wait_until > time.time():
+                text += f' · wait {int(self.wait_until - time.time()) + 1}s'
         return text
 
     async def process_queue(self, job):

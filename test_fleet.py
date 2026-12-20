@@ -32,7 +32,7 @@ class Channel:
         self.bad_files = set()
         self.on_edit = None
 
-    async def probe(self, client, media, chunks, timeout, before_chunk=None):
+    async def probe(self, client, media, chunks, timeout, before_chunk=None, on_chunk=None):
         if not media.file_id.startswith(f'{client.me.id}:'):
             raise AssertionError('Cross-account file reference')
         self.probes[client.me.id] += 1

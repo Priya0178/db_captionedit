@@ -99,6 +99,9 @@ class Store:
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS metadata_pacing (
+                channel INTEGER, bot INTEGER, spacing REAL, flooded REAL, strikes INTEGER,
+                PRIMARY KEY(channel,bot));
             CREATE TABLE IF NOT EXISTS metadata_limits (
                 channel INTEGER PRIMARY KEY, deadline REAL, spacing REAL);
             CREATE TABLE IF NOT EXISTS backups (
@@ -479,6 +482,13 @@ class Store:
 
     def cached(self, key):
         row = self.db.execute('SELECT details FROM cache WHERE key=?', (key,)).fetchone()
+        return row[0] if row else None
+
+    def cached_larger(self, keys):
+        marks = ','.join('?' for _ in keys)
+        row = self.db.execute(
+            f'SELECT details FROM cache WHERE key IN ({marks}) ORDER BY key DESC LIMIT 1', keys
+        ).fetchone()
         return row[0] if row else None
 
     def cache(self, key, details):

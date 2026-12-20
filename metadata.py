@@ -162,7 +162,7 @@ def ready(data):
     )
 
 
-async def inspect_media(client, media, max_chunks=4, timeout=20, before_chunk=None):
+async def inspect_media(client, media, max_chunks=4, timeout=20, before_chunk=None, on_chunk=None):
     """Probe 1, 2, 4 ... MiB using one stream. Queue time is outside the I/O budget."""
     size = getattr(media, 'file_size', 0) or 0
     chunks = min(max_chunks, (size - 1) // CHUNK)
@@ -183,6 +183,8 @@ async def inspect_media(client, media, max_chunks=4, timeout=20, before_chunk=No
                     if not part:
                         break
                     parts.append(part)
+                    if on_chunk:
+                        on_chunk()
                     if n == chunks or not (n & (n - 1)):
                         data = await probe_prefix(parts)
                         if ready(data):

@@ -260,24 +260,71 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.channel.edits[1], 2)
         self.assertIn('Original caption still present', self.store.issues(job))
 
-    async def test_metadata_cooldown_shared_persistent_and_stoppable(self):
+    async def test_metadata_cooldown_independent_persistent_and_stoppable(self):
         gate = MetadataGate(self.store, 1)
         team = TeamEditor(self.fleet, self.store, metadata_gate=gate)
-        team.editors[1].cooldown(2989, 'metadata')
+        w = team.editors[1]
+        w.cooldown(2989, 'metadata')
         saved = MetadataGate(self.store, 1)
-        self.assertGreater(saved.until, time.time() + 2980)
-        self.assertEqual(saved.gap, 2)
+        self.assertGreater(self.store.wait_for_bot(w.account.bot_id), time.time() + 2989)
+        self.assertEqual(saved.state(w).gap, 2)
+        self.assertEqual(saved.shared.gap, 1)
         self.assertEqual(team.wait_until, 0)
-        wait = asyncio.create_task(saved.take(team))
+        wait = asyncio.create_task(saved.take(w))
         await asyncio.sleep(0.01)
+        await asyncio.wait_for(saved.take(team), 0.2)
         self.assertFalse(wait.done())
         team.stop.set()
         with self.assertRaises(Paused):
             await asyncio.wait_for(wait, 1)
-        saved.until = 0
+        w.wait_until = 0
         for _ in range(200):
-            saved.success()
-        self.assertAlmostEqual(MetadataGate(self.store, 1).gap, 1.6)
+            saved.success(w)
+        self.assertAlmostEqual(MetadataGate(self.store, 1).state(w).gap, 1.6)
+
+    async def test_escalating_wait_and_shared_slowdown_after_restart(self):
+        team = TeamEditor(self.fleet, self.store, metadata_gate=MetadataGate(self.store, 1))
+        w = team.editors[1]
+        with patch('editor.time.time', return_value=2000000000):
+            w.cooldown(3, 'metadata')
+            self.assertEqual(w.wait_until, 2000000005)
+        gate = w.metadata_gate = MetadataGate(self.store, 1)
+        with patch('editor.time.time', return_value=2000000010):
+            w.cooldown(10, 'metadata')
+            self.assertEqual(w.wait_until, 2000000024)
+        self.assertEqual((gate.state(w).gap, gate.state(team).gap, gate.shared.gap), (4, 1, 2))
+        self.assertEqual(team.wait_until, 0)
+
+    async def test_real_ten_second_metadata_retry_preserves_other_workers(self):
+        from metadata import inspect_media
+
+        team = TeamEditor(self.fleet, self.store, metadata_gate=MetadataGate(self.store, 0.01))
+        w = team.editors[1]
+        attempts = []
+
+        async def stream(*args, **kwargs):
+            attempts.append(time.monotonic())
+            yield b'x'
+            if len(attempts) == 1:
+                raise FloodWait(10)
+
+        w.client.stream_media = stream
+        with (
+            patch('editor.inspect_media', inspect_media),
+            patch('metadata.probe_prefix', return_value={}),
+            self.assertLogs('editor', level='WARNING') as logs,
+        ):
+            running = asyncio.create_task(w.inspect(w.client.post(1).video))
+            await asyncio.sleep(0.1)
+            self.assertGreater(w.wait_until, time.time() + 10)
+            await asyncio.wait_for(
+                asyncio.gather(*(team.metadata_gate.take(e) for e in team.editors if e is not w)), 1
+            )
+            self.assertFalse(running.done())
+            await asyncio.wait_for(running, 15)
+        self.assertIn('W1 metadata chunks=1/4 FloodWait=10s', ' '.join(logs.output))
+        self.assertEqual(len(attempts), 2)
+        self.assertGreaterEqual(attempts[1] - attempts[0], 12)
 
     async def test_five_bots_probe_same_media_once(self):
         team = TeamEditor(self.fleet, self.store, metadata_gate=MetadataGate(self.store, 1))
@@ -295,5 +342,14 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*(gate.take(e) for e in team.editors))
         self.assertGreaterEqual(time.monotonic() - start, 0.078)
         team.cooldown(5, 'edit')
-        self.assertEqual(gate.until, 0)
-        self.assertEqual(gate.gap, 0.02)
+        self.assertEqual(gate.shared.strikes, 0)
+        self.assertEqual(gate.shared.gap, 0.02)
+
+    async def test_lower_chunk_limit_reuses_cached_details_but_refresh_still_probes(self):
+        media = self.client.post(1).video
+        self.store.cache('v2:4:1', INFO)
+        editor = Editor(self.client, self.store, chunks=2)
+        self.assertEqual(await editor.details(media), INFO)
+        self.assertFalse(self.channel.probes)
+        await editor.details(media, refresh=True)
+        self.assertEqual(sum(self.channel.probes.values()), 1)
