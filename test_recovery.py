@@ -1,0 +1,261 @@
+"""Offline regression tests for rate limits, recovery and paused legacy queues."""
+
+import asyncio
+import tempfile
+import time
+import unittest
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from pyrogram.errors import FloodWait
+
+from editor import CAPTION_PREFIX, Editor, bold_caption, matches
+from fleet import RECHECK, TeamEditor
+from progress import Store
+from test_fleet import CHANNEL, Channel, connect
+
+OLD_FAILURE = 'Caption or bold formatting not confirmed'
+NAME = 'Movie.🎦.mkv'
+INFO = '🎬720p ⏳12s\n🔊Hindi, English\n💬None'
+TEXT = NAME + '\n\n' + INFO
+SPLIT = [bold_caption(INFO, NAME + '\n\n'), bold_caption(NAME)]
+
+
+class BulkTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name)
+        self.channel = Channel()
+        self.store = Store(self.path, CHANNEL)
+        self.addCleanup(self.store.db.close)
+        self.fleet = await connect(self.channel, self.store)
+        self.addAsyncCleanup(self.fleet.close)
+        self.client = self.fleet.main.client
+        self.enterContext(patch('editor.inspect_media', new=self.channel.probe))
+
+    def test_split_bold_utf16_whitespace_and_partial_formatting(self):
+        self.assertTrue(matches(SimpleNamespace(caption=TEXT, caption_entities=SPLIT), TEXT))
+        for entities in (
+            [],
+            SPLIT[:1],
+            SPLIT[1:],
+            [bold_caption(TEXT[:-1])],
+            [bold_caption(TEXT + '!')],
+        ):
+            self.assertFalse(matches(SimpleNamespace(caption=TEXT, caption_entities=entities), TEXT))
+        self.assertFalse(matches(SimpleNamespace(caption='old', caption_entities=SPLIT), TEXT))
+
+    def legacy_task(self):
+        job = self.store.create(245, 251)
+        self.store.scanned(job, 7, [(i, str(i)) for i in range(245, 252)])
+        for mid in range(245, 251):
+            self.store.prepare(job, self.client.post(mid), CAPTION_PREFIX + TEXT)
+            self.store.finish(job, mid, 'failed', OLD_FAILURE)
+        job.state = 'paused'
+        self.store.save(job)
+        self.channel.posts[245] = (TEXT, SPLIT)
+        self.channel.posts[246] = (TEXT, [])
+        self.channel.posts[247] = ('manual correction', [])
+        return job
+
+    async def test_repair_keeps_original_progress_and_does_not_overwrite_new_text(self):
+        job = self.legacy_task()
+        report = self.store.issues(job)
+        self.assertIn('6 × ' + OLD_FAILURE, report)
+        self.assertNotIn('/retry ', report)
+        checked = await Editor(self.client, self.store).recheck(job)
+        self.assertIn('Already correct 1', checked)
+        self.assertIn('Incomplete bold 1', checked)
+        self.assertEqual((job.failed, job.unchanged, job.pending, job.last_processed), (5, 1, 1, 250))
+        self.assertEqual(self.client.reads, [tuple(range(245, 251))])
+        repair = await Editor(self.client, self.store).recheck(job, repair=True)
+        self.assertIn('Queued for resume 4', repair)
+        self.assertEqual((job.failed, job.pending, job.unchanged), (1, 5, 1))
+        self.assertEqual([r[0] for r in self.store.batch(job, 10)], [246, 248, 249, 250, 251])
+        self.assertFalse(self.channel.edits or self.channel.probes)
+        self.channel.posts[248] = ('changed after repair request', [])
+        self.store.db.close()
+        store = Store(self.path, CHANNEL)
+        self.addCleanup(store.db.close)
+        saved = store.load()
+        store.resume(saved)
+        await Editor(self.client, store, delay=0).run(saved)
+        self.assertEqual(self.channel.edits, Counter([246, 249, 250, 251]))
+        self.assertEqual((saved.edited, saved.failed, saved.unchanged, saved.pending), (4, 2, 1, 0))
+        self.assertEqual(saved.state, 'errors')
+        self.assertIn('Caption changed before repair', store.issues(saved))
+        self.assertIn('2 open issues', store.issues(saved))
+        self.assertEqual(sum(self.channel.probes.values()), 1)
+        self.assertEqual(store.db.execute('SELECT count(*) FROM repair_guard').fetchone()[0], 0)
+
+    async def test_repair_retains_missing_ids_and_replacements(self):
+        job = self.legacy_task()
+        post = self.client.post(245)
+        post.video.file_unique_id = 'replaced'
+        self.client.get_messages = AsyncMock(return_value=[post])
+        check = Editor(self.client, self.store)
+        report = await check.recheck(job, repair=True)
+        self.assertIn('Unavailable or changed media 6', report)
+        self.assertEqual((job.failed, job.pending), (6, 1))
+        self.assertFalse(self.channel.edits)
+
+    async def test_stale_first_read_does_not_resend(self):
+        job = self.store.create(1, 1)
+        old = self.client.post(1)
+        fetch = self.client.get_messages
+        calls = 0
+
+        async def stale(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                return [old]
+            return await fetch(*args, **kwargs)
+
+        self.client.get_messages = stale
+        ed = Editor(self.client, self.store, delay=0)
+        ed.wait = AsyncMock()
+        await ed.run(job)
+        self.assertEqual((calls, job.edited, job.failed), (4, 1, 0))
+        self.assertEqual(self.channel.edits, Counter([1]))
+
+    async def test_expired_startup_workers_rejoin_same_task(self):
+        for slot in self.fleet.accounts[1:]:
+            slot.error = RECHECK
+            slot.until = time.time() - 1
+        job = self.store.create(1, 100)
+        await TeamEditor(self.fleet, self.store, delay=0).run(job)
+        self.assertEqual([b['checked'] for b in job.bots.values()], [20] * 5)
+        self.assertIn('5/5 ready', self.fleet.report())
+        self.assertEqual(self.channel.edits, Counter(range(1, 101)))
+
+    async def test_rejoin_during_dispatch_preserves_other_workers_reservations(self):
+        slot = self.fleet.accounts[1]
+        slot.error = RECHECK
+        job = self.store.create(1, 40)
+        self.store.scanned(job, 40, [(i, str(i)) for i in range(1, 41)])
+        gate = asyncio.Event()
+
+        async def hold(bot_id, mid):
+            if bot_id == slot.bot_id:
+                gate.set()
+            await gate.wait()
+
+        self.channel.on_edit = hold
+        slot.until = time.time() + 0.1
+        with patch('fleet.BATCH', 2):
+            await asyncio.wait_for(TeamEditor(self.fleet, self.store, delay=0).run(job), 3)
+        self.assertGreater(job.bots['101']['edited'], 0)
+        self.assertEqual(self.channel.edits, Counter(range(1, 41)))
+
+    async def test_recheck_flood_and_lost_rights_stay_excluded(self):
+        first, second = self.fleet.accounts[1:3]
+        first.error = second.error = RECHECK
+        first.client.get_chat_member = AsyncMock(side_effect=FloodWait(30))
+        second.client.allowed = False
+        job = self.store.create(1, 20)
+        await asyncio.wait_for(TeamEditor(self.fleet, self.store, delay=0).run(job), 2)
+        self.assertFalse(first.client.reads or second.client.reads)
+        self.assertEqual(first.error, RECHECK)
+        self.assertEqual(second.error, 'Needs Edit Messages')
+        self.assertGreater(self.store.wait_for_bot(first.bot_id), time.time())
+        self.assertEqual(job.edited, 20)
+
+    async def test_no_fake_eta_after_a_minute_without_progress(self):
+        job = self.store.create(1, 10)
+        editor = Editor(self.client, self.store)
+        editor.job = job
+        editor.start_phase()
+        job.scanned = 1
+        editor.status()
+        editor.last_change -= 80
+        text = editor.status()
+        self.assertIn('ETA paused', text)
+        self.assertNotIn('IDs/s', text)
+
+    async def test_timeout_after_success_verifies_before_resending(self):
+        from pyrogram.errors import InternalServerError
+
+        original = self.client.post
+
+        def post(mid):
+            msg = original(mid)
+            send = msg.edit_caption
+
+            async def lost_response(*args, **kwargs):
+                await send(*args, **kwargs)
+                raise InternalServerError
+
+            msg.edit_caption = lost_response
+            return msg
+
+        self.client.post = post
+        job = self.store.create(1, 1)
+        with self.assertLogs('editor', level='WARNING'):
+            await Editor(self.client, self.store, delay=0).run(job)
+        self.assertEqual(self.channel.edits, Counter([1]))
+        self.assertEqual((job.edited, job.failed), (1, 0))
+
+    async def test_repair_does_not_overwrite_admin_change_on_resume_or_bulk_retry(self):
+        job = self.legacy_task()
+        await Editor(self.client, self.store).recheck(job, repair=True)
+        for _ in range(2):
+            self.store.resume(job)
+            await Editor(self.client, self.store, delay=0).run(job)
+        self.assertEqual(job.failed, 1)
+        self.store.retry(job)
+        await Editor(self.client, self.store, delay=0).run(job)
+        self.assertNotIn(247, self.channel.edits)
+        self.assertEqual(self.channel.posts[247][0], 'manual correction')
+        self.assertEqual(job.issue_count, 1)
+        self.store.retry(job, 247)
+        await Editor(self.client, self.store, delay=0).run(job)
+        self.assertEqual(self.channel.edits[247], 1)
+        self.assertEqual(job.issue_count, 0)
+
+    async def test_paced_stop_after_send_unconfirmed_ids_are_recovered(self):
+        async def pause(bot_id, mid):
+            if len(self.channel.edits) == 22:
+                editor.stop.set()
+
+        self.channel.on_edit = pause
+        job = self.store.create(1, 111)
+        editor = TeamEditor(self.fleet, self.store, delay=0)
+        await editor.run(job)
+        self.assertEqual(job.state, 'paused')
+        self.assertEqual(len(self.channel.edits), 23)
+        self.channel.on_edit = None
+        self.store.db.close()
+        store = Store(self.path, CHANNEL)
+        self.addCleanup(store.db.close)
+        saved = store.load()
+        store.resume(saved)
+        fleet = await connect(self.channel, store)
+        self.addAsyncCleanup(fleet.close)
+        await TeamEditor(fleet, store, delay=0).run(saved)
+        self.assertEqual((saved.state, saved.pending, saved.failed), ('completed', 0, 0))
+        self.assertEqual(self.channel.edits, Counter(range(1, 112)))
+
+    async def test_transient_success_cannot_hide_a_lost_edit(self):
+        job = self.store.create(1, 1)
+        fetch = self.client.get_messages
+        calls = 0
+
+        async def unstable(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            posts = await fetch(*args, **kwargs)
+            if calls >= 3:
+                self.channel.posts.clear()
+                if calls > 3:
+                    return [self.client.post(1)]
+            return posts
+
+        self.client.get_messages = unstable
+        await Editor(self.client, self.store, delay=0).run(job)
+        self.assertEqual((job.edited, job.failed), (0, 1))
+        self.assertEqual(self.channel.edits[1], 2)
+        self.assertIn('Original caption still present', self.store.issues(job))

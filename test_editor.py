@@ -319,7 +319,7 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_batches_recover_only_missing_ids_at_each_phase(self):
         self.messages = {i: video(i) for i in (1, 2, 3)}
-        responses = [[1], [2, 3], [1, 2], [3], [2, 3], [1]]
+        responses = [[1], [2, 3], [1, 2], [3], [2, 3], [1], [1, 2, 3]]
 
         async def fetch(channel, ids, replies):
             return [copy(self.messages[i]) for i in responses.pop(0)]
@@ -330,7 +330,7 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((job.edited, job.unavailable, job.failed), (3, 0, 0))
         self.assertEqual(
             [call.args[1] for call in self.client.get_messages.await_args_list],
-            [[1, 2, 3], [2, 3], [1, 2, 3], [3], [1, 2, 3], [1]],
+            [[1, 2, 3], [2, 3], [1, 2, 3], [3], [1, 2, 3], [1], [1, 2, 3]],
         )
         for msg in self.messages.values():
             msg.edit_caption.assert_awaited_once()

@@ -381,6 +381,8 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn('Stopping', await command('stop'))
             await bot.task
             self.assertIn('Paused', await command('status'))
+            self.assertIn('No channel edits', await command('repair 1'))
+            self.assertIn('No channel edits', await command('recheck 1'))
             self.assertIn('Completed', await command('resume 1'))
             self.assertIn('W4', await command('status'))
             self.assertIn('/retry 1 5', await command('issues 1'))

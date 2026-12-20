@@ -109,6 +109,8 @@ class Store:
                 job INTEGER, mid INTEGER, uid TEXT, target TEXT, error TEXT,
                 PRIMARY KEY(job, mid));
             CREATE INDEX IF NOT EXISTS pending ON queue(job, mid) WHERE error IS NULL;
+            CREATE TABLE IF NOT EXISTS repair_guard (
+                job INTEGER, mid INTEGER, caption TEXT, PRIMARY KEY(job, mid));
             CREATE TABLE IF NOT EXISTS retry_work (
                 job INTEGER, mid INTEGER, PRIMARY KEY(job, mid));
             CREATE TABLE IF NOT EXISTS bot_waits (
@@ -148,7 +150,11 @@ class Store:
         """,
             (self.channel, number, number),
         ).fetchone()
-        return Job(**json.loads(row[0])) if row else None
+        if not row:
+            return None
+        data = json.loads(row[0])
+        data.pop('pace_scale', None)
+        return Job(**data)
 
     def wait_for_bot(self, bot_id):
         row = self.db.execute('SELECT deadline FROM bot_waits WHERE bot=?', (bot_id,)).fetchone()
@@ -163,7 +169,11 @@ class Store:
         row = self.db.execute(
             'SELECT data FROM jobs WHERE channel=? ORDER BY id DESC LIMIT 1', (self.channel,)
         ).fetchone()
-        return Job(**json.loads(row[0])) if row else None
+        if not row:
+            return None
+        data = json.loads(row[0])
+        data.pop('pace_scale', None)
+        return Job(**data)
 
     def create(self, first, last):
         with self.db:
@@ -266,8 +276,16 @@ class Store:
                 job.retry_mid = None
                 job.bots = {}
             if not job.retry_total and not job.scanning and not job.pending and job.failed:
-                self.db.execute('UPDATE queue SET error=NULL WHERE job=?', (job.id,))
-                job.failed = 0
+                rows = self.db.execute(
+                    'UPDATE queue SET error=NULL WHERE job=? AND error IS NOT NULL AND error NOT IN (?,?)',
+                    (job.id, 'Caption changed before repair', 'Caption changed during edit'),
+                )
+                job.failed -= rows.rowcount
+                self.db.execute(
+                    """DELETE FROM issues WHERE job=? AND kind='failed'
+                       AND mid IN (SELECT mid FROM queue WHERE job=? AND error IS NULL)""",
+                    (job.id, job.id),
+                )
                 job.bots = {}
             job.state, job.error = 'running', ''
             self.save(job)
@@ -319,6 +337,7 @@ class Store:
 
     def finish(self, job, mid, outcome, error=None, filename_only=False):
         with self.db:
+            self.db.execute('DELETE FROM repair_guard WHERE job=? AND mid=?', (job.id, mid))
             job.last_processed = mid
             if outcome == 'edited':
                 job.last_edited = mid
@@ -346,6 +365,79 @@ class Store:
             setattr(job, outcome, getattr(job, outcome) + 1)
             self.save(job)
 
+    def protected(self, job, mid):
+        return bool(
+            self.db.execute(
+                'SELECT 1 FROM queue WHERE job=? AND mid=? AND error IN (?,?)',
+                (job.id, mid, 'Caption changed before repair', 'Caption changed during edit'),
+            ).fetchone()
+        )
+
+    def repair_guard(self, job, mid):
+        return self.db.execute(
+            'SELECT caption FROM repair_guard WHERE job=? AND mid=?', (job.id, mid)
+        ).fetchone()
+
+    def schedule_repair(self, job, mid, current, expected):
+        # Don't turn a different caption added by another admin into an automatic retry.
+        backup = self.db.execute(
+            'SELECT caption FROM backups WHERE chat_id=? AND message_id=?', (job.channel, mid)
+        ).fetchone()
+        if current != expected and (not backup or backup[0] != current):
+            with self.db:
+                reason = 'Caption changed before repair'
+                self.db.execute('UPDATE queue SET error=? WHERE job=? AND mid=?', (reason, job.id, mid))
+                self.db.execute(
+                    'UPDATE issues SET reason=? WHERE job=? AND mid=?', (reason, job.id, mid)
+                )
+            return False
+        with self.db:
+            row = self.db.execute(
+                'UPDATE queue SET error=NULL WHERE job=? AND mid=? AND error IS NOT NULL',
+                (job.id, mid),
+            )
+            if row.rowcount != 1:
+                return False
+            self.db.execute('INSERT OR REPLACE INTO repair_guard VALUES (?,?,?)', (job.id, mid, current))
+            self.db.execute('DELETE FROM issues WHERE job=? AND mid=?', (job.id, mid))
+            job.failed -= 1
+            job.state = 'paused'
+            self.save(job)
+        return True
+
+    def unconfirmed(self, job, after, limit):
+        return self.db.execute(
+            """
+            SELECT mid, uid, target FROM queue WHERE job=? AND mid>? AND target IS NOT NULL
+            AND error IN ('Caption or bold formatting not confirmed', 'Could not verify edit',
+                          'Original caption still present', 'Bold formatting incomplete')
+            ORDER BY mid LIMIT ?
+            """,
+            (job.id, after, limit),
+        ).fetchall()
+
+    def confirm_existing(self, job, mid, filename_only):
+        # This is a read-back, not a new edit. Keep the existing scan and edit links.
+        with self.db:
+            row = self.db.execute(
+                'DELETE FROM queue WHERE job=? AND mid=? AND error IS NOT NULL', (job.id, mid)
+            )
+            if row.rowcount != 1:
+                return
+            job.failed -= 1
+            job.unchanged += 1
+            if filename_only:
+                job.filename_only += 1
+                self.db.execute(
+                    "UPDATE issues SET kind='filename_unchanged', reason='Filename only (metadata unavailable)' WHERE job=? AND mid=?",
+                    (job.id, mid),
+                )
+            else:
+                self.db.execute('DELETE FROM issues WHERE job=? AND mid=?', (job.id, mid))
+            if not job.failed and not job.pending and not job.scanning:
+                job.state, job.error = 'completed', ''
+            self.save(job)
+
     def issues(self, job, page=1, *, compact=False):
         count = self.db.execute('SELECT count(*) FROM issues WHERE job=?', (job.id,)).fetchone()[0]
         rows = self.db.execute(
@@ -364,10 +456,19 @@ class Store:
         lines = []
         if not compact:
             lines.append(f'Task #{job.id} · {count:,} open issues · Page {page}')
-            if count:
+            if job.failed and page == 1:
+                reasons = self.db.execute(
+                    "SELECT reason, count(*) FROM issues WHERE job=? AND kind='failed' GROUP BY reason ORDER BY count(*) DESC LIMIT 5",
+                    (job.id,),
+                )
+                lines.extend(f'{n:,} × {reason}' for reason, n in reasons)
+                if not job.retry_total:
+                    lines.append(f'Check existing captions while paused  /recheck {job.id}')
+            if count and not job.pending and not job.scanning:
                 lines.append(f'Retry all  /retry {job.id}')
         for mid, reason in rows[:10]:
-            lines.append(f'{reason}\n{job.link(mid)}\n/retry {job.id} {mid}')
+            retry = '' if job.pending or job.scanning else f'\n/retry {job.id} {mid}'
+            lines.append(f'{reason}\n{job.link(mid)}{retry}')
         if len(rows) > 10:
             lines.append(f'Next  /issues {job.id} {page + 1}')
         if not rows:
@@ -420,6 +521,9 @@ def display(job, speed=0):
             f'⏭ Unchanged {job.unchanged:,}  ·  Skipped {job.skipped:,}',
             f'⚠️ Failed {job.failed:,}',
         ]
+    bold_only = sum(stats.get('bold_only', 0) for stats in job.bots.values())
+    if bold_only:
+        lines.append(f'Bold only {bold_only:,} (included in bot edits)')
     other = job.scanned - job.total - job.unavailable
     if job.unavailable or other:
         lines.append(f'🔎 Unavailable IDs {job.unavailable:,}  ·  Other posts {other:,}')
@@ -447,6 +551,8 @@ def display(job, speed=0):
             note = f' · {stats["error"]}' if stats['error'] else ''
             if wait:
                 note += f' · ⏳ {wait}s'
+                if stats.get('operation'):
+                    note += f' ({stats["operation"]})'
             if scan:
                 lines.append(f'{stats["label"]} · {stats.get("scanned", 0):,} · {stats["floods"]}{note}')
                 continue

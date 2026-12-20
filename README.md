@@ -123,3 +123,12 @@ SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, m
 ## Local tests
 
 With Python 3.11 or 3.12, install requirements.txt and run `python -m unittest -v`. Tests use a temporary database and mocked Telegram requests. Run `python stress_fleet.py` for a separate 100,000-post simulation that stops at 45,231 edits, reopens the database and checks for duplicate or missing edits. Its local runtime does not estimate Telegram speed. Production also requires ffprobe, included in the Docker image.
+
+### Recover an interrupted bulk task
+
+1. Send `/stop` and check for Paused with `/status 14`. Keep the same Compose project and /data volume when rebuilding.
+2. Allow any active Telegram wait to expire. Use `/bots` to check permissions. During a task, workers waiting for a startup permission check automatically recheck when due and can rejoin without a restart.
+3. Send `/repair 14` for the paused original task and wait for its summary. It reads unconfirmed failures with saved targets in batches, without downloading media or editing posts. It clears confirmed matches as unchanged, keeps filename-only warnings, and queues safe corrections alongside pending work. Different captions from another admin stay flagged. Use `/recheck 14` instead to reconcile confirmed matches without scheduling repairs.
+4. Use `/resume 14` to process the pending queue. Check `/issues 14` for remaining reasons. Previously successful posts have no saved queue target. For a known missed ID, review `/preview 4327 4327` before using `/apply 4327 4327` after the task finishes. Substitute the actual ID.
+
+During normal editing the bot reads sent captions back twice in batches before deciding whether to resend. It checks the media identity, exact text and bold coverage, including multiple bold spans separated by whitespace. A remaining mismatch after the bounded retry stays visible in issues. Bold-only edits can look identical in plain text. The status shows the operation that triggered a recorded wait and suppresses stalled ETA estimates. Telegram may still impose waits.

@@ -12,6 +12,7 @@ from pyrogram.errors import (
     ChannelPrivate,
     ChatAdminRequired,
     FloodWait,
+    InternalServerError,
     MessageNotModified,
 )
 from pyrogram.types import Message, MessageEntity
@@ -55,11 +56,24 @@ def video_of(message):
 def matches(message, caption):
     if message.caption != caption:
         return False
-    length = len(caption.encode('utf-16-le')) // 2
-    return any(
-        e.type == MessageEntityType.BOLD and e.offset == 0 and e.length == length
+    # Telegram may split bold spans around links and line breaks. Only whitespace
+    # may remain unstyled. Entity offsets use UTF-16 units, including for emoji.
+    spans = sorted(
+        (e.offset, e.offset + e.length)
         for e in message.caption_entities or []
+        if e.type == MessageEntityType.BOLD
     )
+    if not spans:
+        return False
+    raw = caption.encode('utf-16-le')
+    end = 0
+    for start, stop in spans:
+        if start < 0 or stop <= start or 2 * stop > len(raw):
+            return False
+        if start > end and raw[2 * end : 2 * start].decode('utf-16-le', 'replace').strip():
+            return False
+        end = max(end, stop)
+    return not raw[2 * end :].decode('utf-16-le', 'replace').strip()
 
 
 @dataclass
@@ -104,19 +118,21 @@ class Editor:
                 return
             raise Paused
 
-    def cooldown(self, seconds):
+    def cooldown(self, seconds, operation='request'):
+        LOG.warning('FloodWait %ss during %s', seconds, operation)
         self.wait_until = max(self.wait_until, time.time() + seconds + 1)
         if self.account:
             self.account.defer(self.wait_until)
             if self.stats is not None:
                 self.stats['until'] = self.wait_until
                 self.stats['floods'] += 1
+                self.stats['operation'] = operation
         elif self.job:
             self.job.wait_until = self.wait_until
         if self.job:
             self.store.save(self.job)
 
-    async def call(self, func, *args, confirming=False, **kwargs):
+    async def call(self, func, *args, confirming=False, operation='request', **kwargs):
         """Share Telegram flood waits across the scan, probes and edits."""
         attempt = 0
         while True:
@@ -125,10 +141,13 @@ class Editor:
             if not confirming:
                 self.check_stop()
             try:
+                if operation in ('read', 'verify'):
+                    async with asyncio.timeout(60):
+                        return await func(*args, **kwargs)
                 return await func(*args, **kwargs)
             except FloodWait as exc:
-                self.cooldown(exc.value)
-            except OSError:
+                self.cooldown(exc.value, operation)
+            except (OSError, InternalServerError):
                 if attempt == 3:
                     raise
                 await self.wait(2**attempt)
@@ -136,7 +155,12 @@ class Editor:
 
     async def read_posts(self, ids, *, confirming=False):
         return await self.call(
-            self.client.get_messages, self.store.channel, ids, replies=0, confirming=confirming
+            self.client.get_messages,
+            self.store.channel,
+            ids,
+            replies=0,
+            confirming=confirming,
+            operation='verify' if confirming else 'read',
         )
 
     async def messages(self, ids, *, confirming=False, scan_read=None):
@@ -186,7 +210,9 @@ class Editor:
                 return await self.probing[key]
 
         async def probe():
-            data = await self.call(inspect_media, self.client, media, self.chunks, self.timeout)
+            data = await self.call(
+                inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata'
+            )
             details = caption_details(data)
             if key and details:
                 self.store.cache(key, details)
@@ -215,13 +241,17 @@ class Editor:
         if not media:
             return None
         if not video_of(message):
-            data = await self.call(inspect_media, self.client, media, self.chunks, self.timeout)
+            data = await self.call(
+                inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata'
+            )
             containers = ((data.get('format') or {}).get('format_name') or '').split(',')
             details = caption_details(data)
             if details and VIDEO_CONTAINERS.intersection(containers):
                 return format_caption(media.file_name, details)
             return None
         if self.job.retry_total:
+            if self.job.retry_mid is None and self.store.protected(self.job, message.id):
+                return None
             # A named post explicitly targets its current video. Bulk retry respects known media IDs.
             if self.job.retry_mid is None and uid and media.file_unique_id != uid:
                 return None
@@ -240,6 +270,9 @@ class Editor:
         if caption is None:
             edit.outcome, edit.reason = 'skipped', 'Media changed after scan'
             if self.job.retry_total:
+                if self.job.retry_mid is None and self.store.protected(self.job, edit.mid):
+                    edit.reason = 'Caption changed before repair'
+                    return
                 edit.reason = (
                     'Media changed, review before individual retry'
                     if video_of(message)
@@ -249,24 +282,43 @@ class Editor:
         if matches(message, caption):
             edit.outcome = 'unchanged'
             return
+        guard = self.store.repair_guard(self.job, edit.mid)
         await self.wait(self.next_edit - time.monotonic())
+        if guard:
+            # A large job can leave minutes between the original batch read and this write.
+            latest = (await self.messages([edit.mid])).get(edit.mid)
+            media = video_of(latest)
+            if latest is None:
+                edit.outcome, edit.reason = 'failed', 'Could not verify edit'
+                return
+            if not media or media.file_unique_id != self.edit_media(message).file_unique_id:
+                edit.outcome, edit.reason = 'skipped', 'Media replaced during edit'
+                return
+            if matches(latest, caption):
+                edit.outcome = 'unchanged'
+                return
+            if latest.caption not in (guard[0], caption):
+                edit.outcome, edit.reason = 'failed', 'Caption changed before repair'
+                return
+            message = edit.message = latest
         self.store.prepare(self.job, message, CAPTION_PREFIX + caption)
 
         async def submit():
             self.next_edit = time.monotonic() + self.delay
             try:
-                await message.edit_caption(
-                    caption,
-                    parse_mode=ParseMode.DISABLED,
-                    caption_entities=[bold_caption(caption)],
-                    reply_markup=message.reply_markup,
-                )
-            except OSError:
+                async with asyncio.timeout(60):
+                    await message.edit_caption(
+                        caption,
+                        parse_mode=ParseMode.DISABLED,
+                        caption_entities=[bold_caption(caption)],
+                        reply_markup=message.reply_markup,
+                    )
+            except (OSError, InternalServerError):
                 # A lost response may mean the edit already landed. Verify before any resend.
                 LOG.warning('No edit response on %s, checking channel', edit.mid)
 
         try:
-            await self.call(submit)
+            await self.call(submit, operation='edit')
             edit.outcome = 'sent'
         except MessageNotModified:
             edit.outcome = 'not_modified'
@@ -279,25 +331,41 @@ class Editor:
     async def verify(self, edits):
         """Count edits only after a fresh channel read. Keep the queue intact until then."""
         pending = [edit for edit in edits if edit.outcome in ('sent', 'not_modified')]
-        for attempt in range(2):
+        for attempt in range(3):
             if not pending:
                 break
+            if attempt and self.delay and not self.stop.is_set():
+                # Allow a stale read to settle before sending any duplicate edit.
+                await self.wait(1)
             posts = await self.messages([edit.mid for edit in pending], confirming=True)
             retry = []
             for edit in pending:
                 current = posts.get(edit.mid)
                 media = self.edit_media(current)
                 if current is None:
-                    edit.outcome, edit.reason = 'failed', 'Could not verify edit'
+                    if not attempt and not self.stop.is_set():
+                        retry.append(edit)
+                    else:
+                        edit.outcome, edit.reason = 'failed', 'Could not verify edit'
                 elif not media or media.file_unique_id != self.edit_media(edit.message).file_unique_id:
                     edit.outcome, edit.reason = 'skipped', 'Media replaced during edit'
                 elif matches(current, edit.caption):
+                    if not attempt and not self.stop.is_set():
+                        retry.append(edit)
+                        continue
                     edit.outcome = 'edited' if edit.outcome == 'sent' else 'unchanged'
                 elif current.caption != edit.message.caption and current.caption != edit.caption:
                     # Another admin changed this post. Never overwrite that change on an automatic retry.
                     edit.outcome, edit.reason = 'failed', 'Caption changed during edit'
-                elif attempt or self.stop.is_set():
-                    edit.outcome, edit.reason = 'failed', 'Caption or bold formatting not confirmed'
+                elif not attempt and not self.stop.is_set():
+                    retry.append(edit)
+                elif attempt == 2 or self.stop.is_set() or edit.outcome == 'not_modified':
+                    edit.outcome = 'failed'
+                    edit.reason = (
+                        'Bold formatting incomplete'
+                        if current.caption == edit.caption
+                        else 'Original caption still present'
+                    )
                 else:
                     edit.message = current
                     await self.send(edit)
@@ -310,6 +378,8 @@ class Editor:
                 self.edit_media(edit.message).file_name, ''
             )
             if self.stats is not None:
+                if edit.outcome == 'edited' and edit.message.caption == edit.caption:
+                    self.stats['bold_only'] = self.stats.get('bold_only', 0) + 1
                 self.stats['checked'] += 1
                 self.stats['edited'] += int(edit.outcome == 'edited')
                 self.stats['last_id'] = edit.mid
@@ -346,7 +416,7 @@ class Editor:
                     if staged:
                         await self.verify(staged)
                     raise
-                if len(staged) >= VERIFY_BATCH or not pending or time.monotonic() - last_check >= 4:
+                if len(staged) >= VERIFY_BATCH or not pending or time.monotonic() - last_check >= 20:
                     await self.verify(staged)
                     staged.clear()
                     last_check = time.monotonic()
@@ -359,12 +429,21 @@ class Editor:
     def start_phase(self):
         self.since = time.monotonic()
         self.baseline = self.job.progress[0]
+        self.last_count = self.baseline
+        self.last_change = self.since
 
     def status(self):
         job = self.job
         count = job.progress[0]
-        elapsed = time.monotonic() - self.since
-        return display(job, (count - self.baseline) / elapsed if elapsed > 0 else 0)
+        now = time.monotonic()
+        if self.last_count != count:
+            self.last_count, self.last_change = count, now
+        stalled = job.state == 'running' and now - self.last_change >= 60
+        elapsed = now - self.since
+        text = display(job, (count - self.baseline) / elapsed if elapsed > 0 and not stalled else 0)
+        if stalled:
+            text += f'\nNo verified progress for {int(now - self.last_change)}s · ETA paused'
+        return text
 
     async def process_queue(self, job):
         while rows := self.store.batch(job, BATCH):
@@ -393,6 +472,51 @@ class Editor:
             job.state, job.error = 'paused', type(exc).__name__
         finally:
             self.store.save(job)
+
+    async def recheck(self, job, *, repair=False):
+        """Read stored targets from this task without probing or sending edits."""
+        if job.retry_total or job.state not in ('paused', 'errors'):
+            raise ValueError('Pause the original task before rechecking.')
+        self.job = job
+        self.start_phase()
+        after = checked = confirmed = different = incomplete = unavailable = scheduled = 0
+        while rows := self.store.unconfirmed(job, after, BATCH):
+            self.check_stop()
+            posts = await self.messages([mid for mid, _, _ in rows])
+            for mid, uid, target in rows:
+                after = mid
+                checked += 1
+                current = posts.get(mid)
+                media = video_of(current)
+                if (
+                    not uid
+                    or not media
+                    or media.file_unique_id != uid
+                    or not target.startswith(CAPTION_PREFIX)
+                ):
+                    unavailable += 1
+                    continue
+                caption = target.removeprefix(CAPTION_PREFIX)
+                if (
+                    repair
+                    and not matches(current, caption)
+                    and self.store.schedule_repair(job, mid, current.caption, caption)
+                ):
+                    scheduled += 1
+                elif current.caption != caption:
+                    different += 1
+                elif not matches(current, caption):
+                    incomplete += 1
+                else:
+                    self.store.confirm_existing(job, mid, caption == format_caption(media.file_name, ''))
+                    confirmed += 1
+            await asyncio.sleep(0)
+        return (
+            f'Task #{job.id} · Rechecked {checked:,} · No channel edits\n'
+            f'Already correct {confirmed:,} · Different text {different:,}\n'
+            f'Incomplete bold {incomplete:,} · Unavailable or changed media {unavailable:,}\n'
+            f'Queued for resume {scheduled:,} · Failed remaining {job.failed:,} · /status {job.id}'
+        )
 
     async def preview(self, request, first, last):
         shown = 0
