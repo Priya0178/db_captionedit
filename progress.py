@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from status_ui import display
+from plugins.status_ui import display
 
 __all__ = ['Job', 'Store', 'display', 'timestamp']
 

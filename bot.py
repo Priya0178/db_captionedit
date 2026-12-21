@@ -13,10 +13,10 @@ from pyrogram.enums import ParseMode
 
 from editor import Editor, MetadataGate, Paused
 from fleet import RECHECK, Fleet, TeamEditor, bot_tokens
-from live_status import LiveStatus
 from media_pool import WAITS
+from plugins.live_status import LiveStatus
+from plugins.status_transport import StatusSender
 from progress import Store, display
-from status_transport import StatusSender
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)

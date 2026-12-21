@@ -12,7 +12,7 @@ from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageIdInvalid, MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-LOG = logging.getLogger(__name__)
+LOG = logging.getLogger('status_transport')
 
 
 @dataclass(frozen=True)

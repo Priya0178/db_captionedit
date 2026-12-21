@@ -13,8 +13,8 @@ from unittest.mock import AsyncMock, patch
 from pyrogram.errors import FloodWait
 
 from editor import Editor
-from matroska import header_probe
-from metadata import CHUNK, caption_details, inspect_media, probe_prefix
+from plugins.matroska import header_probe
+from plugins.metadata import CHUNK, caption_details, inspect_media, probe_prefix
 from plugins.test_editor import CHANNEL, video
 from progress import Store
 
@@ -62,7 +62,7 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
         blocks = late_tracks()
         read = AsyncMock(side_effect=lambda index, budget: (blocks[index], 0.01))
         seen = []
-        with patch('metadata.probe_prefix', side_effect=[{}, DATA]) as probe:
+        with patch('plugins.metadata.probe_prefix', side_effect=[{}, DATA]) as probe:
             result = await inspect_media(
                 None,
                 SimpleNamespace(file_size=20 * CHUNK),
@@ -85,7 +85,7 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
             read = AsyncMock(
                 side_effect=lambda i, budget, size=size: (first[: min(CHUNK, size - i * CHUNK)], 0)
             )
-            with patch('metadata.probe_prefix', return_value={}):
+            with patch('plugins.metadata.probe_prefix', return_value={}):
                 self.assertEqual(
                     await inspect_media(
                         None, SimpleNamespace(file_size=size), max_chunks=limit, read_chunk=read
@@ -98,7 +98,7 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
     async def test_wait_and_transport_error_on_second_read_propagate(self):
         for exc in (FloodWait(10), TimeoutError()):
             read = AsyncMock(side_effect=[(late_tracks()[0], 0), exc])
-            with patch('metadata.probe_prefix', return_value={}), self.assertRaises(type(exc)):
+            with patch('plugins.metadata.probe_prefix', return_value={}), self.assertRaises(type(exc)):
                 await inspect_media(None, SimpleNamespace(file_size=10 * CHUNK), read_chunk=read)
             self.assertEqual(read.await_args.args[0], 7)
 
@@ -109,8 +109,8 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
         }
         read = AsyncMock(return_value=(late_tracks()[0], 0))
         with (
-            patch('metadata.probe_prefix', return_value=data),
-            patch('metadata.header_probe') as fallback,
+            patch('plugins.metadata.probe_prefix', return_value=data),
+            patch('plugins.metadata.header_probe') as fallback,
         ):
             self.assertEqual(
                 await inspect_media(None, SimpleNamespace(file_size=10 * CHUNK), read_chunk=read), data

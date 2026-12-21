@@ -298,7 +298,7 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(team.wait_until, 0)
 
     async def test_real_ten_second_metadata_retry_preserves_other_workers(self):
-        from metadata import inspect_media
+        from plugins.metadata import inspect_media
 
         team = TeamEditor(self.fleet, self.store, metadata_gate=MetadataGate(self.store, 0.01))
         w = team.editors[1]
@@ -313,7 +313,7 @@ class BulkTests(unittest.IsolatedAsyncioTestCase):
         w.client.stream_media = stream
         with (
             patch('editor.inspect_media', inspect_media),
-            patch('metadata.probe_prefix', return_value={}),
+            patch('plugins.metadata.probe_prefix', return_value={}),
             self.assertLogs('editor', level='WARNING') as logs,
         ):
             running = asyncio.create_task(w.inspect(w.client.post(1).video))

@@ -20,7 +20,7 @@ from pyrogram.errors import (
 from pyrogram.types import Message, MessageEntity
 
 from media_pool import WAITS, MediaReadError, rpc_name
-from metadata import (
+from plugins.metadata import (
     CHUNK,
     cached_quality,
     caption_details,

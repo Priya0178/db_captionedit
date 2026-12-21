@@ -14,9 +14,9 @@ from pyrogram.errors import (
 )
 
 from media_pool import WAITS
-from status_transport import RichUnavailable, StatusSender
+from plugins.status_transport import RichUnavailable, StatusSender
 
-LOG = logging.getLogger(__name__)
+LOG = logging.getLogger('live_status')
 UNEDITABLE = (
     MessageIdInvalid,
     MsgIdInvalid,

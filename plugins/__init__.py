@@ -1,1 +1,1 @@
-"""Offline tests for the caption editor."""
+"""Status updates, media metadata and offline tests for the caption editor."""

@@ -5,11 +5,11 @@ import json
 import logging
 import re
 
-from matroska import header_probe
-from media_headers import MP4_START, Blocks, MissingBlock, movie_header
 from media_pool import WAITS
+from plugins.matroska import header_probe
+from plugins.media_headers import MP4_START, Blocks, MissingBlock, movie_header
 
-LOG = logging.getLogger(__name__)
+LOG = logging.getLogger('metadata')
 
 CHUNK = 1024 * 1024
 LANGUAGES = {

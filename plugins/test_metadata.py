@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 from pyrogram.errors import FloodWait
 
-from metadata import CHUNK, format_caption, inspect_media, make_caption
+from plugins.metadata import CHUNK, format_caption, inspect_media, make_caption
 
 
 class MetadataTests(unittest.IsolatedAsyncioTestCase):
@@ -132,7 +132,7 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
                 return data if len(parts) >= expected else {}
 
             gate = AsyncMock()
-            with patch('metadata.probe_prefix', new=probe):
+            with patch('plugins.metadata.probe_prefix', new=probe):
                 self.assertEqual(
                     await inspect_media(SimpleNamespace(stream_media=stream), media, before_chunk=gate),
                     data,
@@ -148,7 +148,7 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
         async def gate():
             await asyncio.sleep(0.04)
 
-        with patch('metadata.probe_prefix', return_value={}), self.assertRaises(FloodWait):
+        with patch('plugins.metadata.probe_prefix', return_value={}), self.assertRaises(FloodWait):
             await inspect_media(
                 SimpleNamespace(stream_media=stream),
                 SimpleNamespace(file_id='x', file_size=10 * CHUNK),

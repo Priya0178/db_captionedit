@@ -21,7 +21,7 @@ from pyrogram.file_id import FileId, FileType
 from editor import Editor, MetadataGate
 from fleet import Fleet, TeamEditor
 from media_pool import MediaReadError, rpc_name
-from metadata import CHUNK
+from plugins.metadata import CHUNK
 from plugins.test_fleet import CHANNEL, TOKENS, Channel, Session
 from progress import Store
 
@@ -60,7 +60,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.keys = self.enterContext(patch('media_pool.Auth'))
         self.keys.return_value.create = AsyncMock(return_value=b'opaque')
         self.enterContext(patch('media_pool.Session', side_effect=self.connect))
-        self.probe = self.enterContext(patch('metadata.probe_prefix', return_value=TRACKS))
+        self.probe = self.enterContext(patch('plugins.metadata.probe_prefix', return_value=TRACKS))
         self.gate = MetadataGate(self.store, 0)
         for slot in self.fleet.accounts:
             client = slot.client

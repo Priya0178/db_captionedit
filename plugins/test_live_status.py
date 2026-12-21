@@ -18,7 +18,7 @@ from pyrogram.errors import (
 )
 
 from editor import Editor
-from live_status import LiveStatus
+from plugins.live_status import LiveStatus
 from plugins.test_fleet import CHANNEL
 from progress import Store
 

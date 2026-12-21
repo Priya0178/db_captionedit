@@ -11,9 +11,9 @@ from pyrogram.errors import FloodWait
 from pyrogram.parser import Parser
 
 from editor import Editor
-from live_status import LiveStatus
+from plugins.live_status import LiveStatus
+from plugins.status_transport import RichTarget, StatusSender
 from progress import Job, display
-from status_transport import RichTarget, StatusSender
 
 
 def example():
@@ -139,7 +139,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.editor.start_phase()
         self.sender = StatusSender('123:fake')
         self.live = LiveStatus(self.request, self.editor, self.job, 60, self.sender)
-        self.http = self.enterContext(patch('status_transport.HTTPSConnection')).return_value
+        self.http = self.enterContext(patch('plugins.status_transport.HTTPSConnection')).return_value
         self.response(200, message_id=65)
 
     def response(self, code, message_id=0, message=''):

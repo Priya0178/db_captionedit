@@ -13,9 +13,15 @@ from unittest.mock import AsyncMock, patch
 from pyrogram.errors import FloodWait
 
 from editor import Editor
-from matroska import header_probe
-from media_headers import Blocks, MissingBlock, movie_header
-from metadata import CHUNK, ProbeMiss, caption_details, inspect_media, probe_prefix
+from plugins.matroska import header_probe
+from plugins.media_headers import Blocks, MissingBlock, movie_header
+from plugins.metadata import (
+    CHUNK,
+    ProbeMiss,
+    caption_details,
+    inspect_media,
+    probe_prefix,
+)
 from plugins.test_editor import CHANNEL, video
 from plugins.test_matroska import EBML, INFO, SEGMENT, TRACKS
 from progress import Store
@@ -62,7 +68,7 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
     async def test_movie_read_is_paced_and_propagates_wait(self):
         first = (5 * CHUNK).to_bytes(4, 'big') + b'mdat'
         get = AsyncMock(side_effect=[(first, 0), FloodWait(10)])
-        with patch('metadata.probe_prefix', return_value={}), self.assertRaises(FloodWait):
+        with patch('plugins.metadata.probe_prefix', return_value={}), self.assertRaises(FloodWait):
             await inspect_media(None, SimpleNamespace(file_size=6 * CHUNK), read_chunk=get)
         self.assertEqual([x.args[0] for x in get.await_args_list], [0, 5])
 
@@ -82,7 +88,7 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
 
         gate = AsyncMock()
         data = {'streams': [{'codec_type': 'video', 'height': 704}]}
-        with patch('metadata.probe_prefix', side_effect=[{}, data]):
+        with patch('plugins.metadata.probe_prefix', side_effect=[{}, data]):
             result = await inspect_media(
                 SimpleNamespace(stream_media=stream),
                 SimpleNamespace(file_id='mock', file_size=6 * CHUNK),
@@ -117,7 +123,7 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
 
             client = SimpleNamespace(get_messages=messages, stream_media=stream)
             job = store.create(10, 10)
-            with patch('metadata.probe_prefix', new=probe):
+            with patch('plugins.metadata.probe_prefix', new=probe):
                 await Editor(client, store, delay=0).run(job)
                 self.assertEqual(job.filename_only, 1)
                 self.assertIn('4/4 chunks', store.issues(job))

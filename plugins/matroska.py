@@ -4,7 +4,7 @@ Only walk declared element boundaries. Never search compressed video, subtitles
 or attachment bytes for marker strings. See RFC 9559, section 5.
 """
 
-from media_headers import Blocks, MissingBlock
+from plugins.media_headers import Blocks, MissingBlock
 
 EBML = 0x1A45DFA3
 SEGMENT = 0x18538067
