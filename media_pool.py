@@ -89,7 +89,7 @@ class MediaPool:
         LOG.info('%s DC%d media session ready (opened=%d)', self.label, dc, self.opened)
         return session
 
-    async def read(self, file_id, index, size):
+    async def read(self, file_id, index, size, *, file_size=None):
         """Caller holds the account lock across pacing and this single chunk."""
         try:
             file = FileId.decode(file_id)
@@ -98,6 +98,9 @@ class MediaPool:
         except Exception:  # noqa: BLE001 - file ID decoding errors may contain private references
             raise MediaReadError('Invalid Telegram document reference') from None
 
+        expected = size if file_size is None else min(size, file_size - index * size)
+        if index < 0 or expected <= 0:
+            raise MediaReadError('Offset outside Telegram document')
         dc = file.dc_id
         location = raw.types.InputDocumentFileLocation(
             id=file.media_id,
@@ -134,6 +137,6 @@ class MediaPool:
             raise
         if isinstance(result, raw.types.upload.FileCdnRedirect):
             raise MediaReadError('Unexpected CDN redirect')
-        if not isinstance(result, raw.types.upload.File) or len(result.bytes) != size:
+        if not isinstance(result, raw.types.upload.File) or len(result.bytes) != expected:
             raise MediaReadError('Incomplete Telegram chunk')
         return result.bytes

@@ -28,6 +28,7 @@ if not ADMINS or CHANNEL_ID >= -1000000000000:
 DATA_DIR = Path(os.getenv('DATA_DIR', '/data'))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CHUNKS = int(os.getenv('MAX_CHUNKS', '4'))
+RETRY_CHUNKS = int(os.getenv('RETRY_MAX_CHUNKS', '8'))
 TIMEOUT = int(os.getenv('PROBE_TIMEOUT', '20'))
 SESSION_REUSE = os.getenv('MEDIA_SESSION_REUSE', '1').strip()
 if SESSION_REUSE not in ('0', '1'):
@@ -43,7 +44,7 @@ if STATUS_RICH not in ('0', '1'):
     raise ValueError('STATUS_RICH must be 0 or 1')
 status_sender = StatusSender(os.environ['BOT_TOKEN'].strip() if STATUS_RICH == '1' else None)
 if not (
-    1 <= CHUNKS <= 8
+    1 <= CHUNKS <= RETRY_CHUNKS <= 8
     and TIMEOUT >= 1
     and math.isfinite(DELAY)
     and DELAY >= 0
@@ -51,7 +52,7 @@ if not (
     and INTERVAL >= 5
 ):
     raise ValueError(
-        'Check MAX_CHUNKS (1-8), PROBE_TIMEOUT (>=1), EDIT_DELAY (>=0), '
+        'Check 1 <= MAX_CHUNKS <= RETRY_MAX_CHUNKS <= 8, PROBE_TIMEOUT (>=1), EDIT_DELAY (>=0), '
         'PROBE_WORKERS (1-8) and PROGRESS_INTERVAL (>=5)'
     )
 store = Store(DATA_DIR, CHANNEL_ID)
@@ -293,6 +294,7 @@ async def handle(client, message):
         'workers': WORKERS,
         'delay': DELAY,
         'chunks': CHUNKS,
+        'retry_chunks': RETRY_CHUNKS,
         'timeout': TIMEOUT,
     }
     active = (

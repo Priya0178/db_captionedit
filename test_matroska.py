@@ -79,10 +79,12 @@ class HeaderTests(unittest.IsolatedAsyncioTestCase):
         first = late_tracks()[0]
         for size, limit, expected in [
             (20 * CHUNK, 1, [0]),
-            (7 * CHUNK + 100, 2, [0, 1]),
+            (7 * CHUNK + 100, 2, [0, 7]),
             (CHUNK, 4, []),
         ]:
-            read = AsyncMock(return_value=(first, 0))
+            read = AsyncMock(
+                side_effect=lambda i, budget, size=size: (first[: min(CHUNK, size - i * CHUNK)], 0)
+            )
             with patch('metadata.probe_prefix', return_value={}):
                 self.assertEqual(
                     await inspect_media(

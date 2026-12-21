@@ -229,6 +229,24 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(MediaReadError):
             await self.pool.read(file_id(dc=2), 0, CHUNK)
 
+    async def test_partial_final_block_must_match_document_size_exactly(self):
+        self.client.invoke = AsyncMock(
+            return_value=raw.types.upload.File(
+                type=raw.types.storage.FileUnknown(), mtime=0, bytes=b'x' * 123
+            )
+        )
+        actual = await self.pool.read(file_id(dc=2), 8, CHUNK, file_size=8 * CHUNK + 123)
+        self.assertEqual(len(actual), 123)
+        request = self.client.invoke.await_args.args[0]
+        self.assertEqual((request.offset, request.limit), (8 * CHUNK, CHUNK))
+        for size in (8 * CHUNK + 124, 8 * CHUNK + 122, 9 * CHUNK):
+            with self.assertRaises(MediaReadError):
+                await self.pool.read(file_id(dc=2), 8, CHUNK, file_size=size)
+        self.client.invoke.reset_mock()
+        with self.assertRaises(MediaReadError):
+            await self.pool.read(file_id(dc=2), 9, CHUNK, file_size=8 * CHUNK + 123)
+        self.client.invoke.assert_not_awaited()
+
     async def test_premium_wait_also_propagates(self):
         self.failures['upload.GetFile'] = [FloodPremiumWait(5)]
         with self.assertRaises(FloodPremiumWait) as raised:

@@ -5,6 +5,7 @@
 !progress.py
 !metadata.py
 !matroska.py
+!media_headers.py
 !fleet.py
 !media_pool.py
 !live_status.py

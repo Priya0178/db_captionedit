@@ -330,8 +330,8 @@ class Store:
         if kind.startswith('filename_'):
             if filename_only:
                 self.db.execute(
-                    "UPDATE issues SET reason='Filename only (metadata unavailable)' WHERE job=? AND mid=?",
-                    (job.id, mid),
+                    'UPDATE issues SET reason=? WHERE job=? AND mid=?',
+                    (error or 'Filename only (metadata unavailable)', job.id, mid),
                 )
                 return False
             job.filename_only -= 1
@@ -354,7 +354,7 @@ class Store:
                 return
             if filename_only:
                 job.filename_only += 1
-                error = 'Filename only (metadata unavailable)'
+                error = error or 'Filename only (metadata unavailable)'
             if error:
                 kind = f'filename_{outcome}' if filename_only else outcome
                 self.db.execute(

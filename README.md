@@ -17,6 +17,7 @@ WORKER_BOT_TOKENS=TOKEN_2,TOKEN_3,TOKEN_4,TOKEN_5
 EDIT_DELAY=0.4
 PROBE_WORKERS=2
 MAX_CHUNKS=4
+RETRY_MAX_CHUNKS=8
 METADATA_DELAY=1
 MEDIA_SESSION_REUSE=1
 PROGRESS_INTERVAL=8
@@ -137,17 +138,20 @@ Read the latest snapshot with `docker compose exec bot cat /data/progress.json`.
 
 SQLite in /data/captions.sqlite3 holds the job history, pending IDs, failures, metadata cache and original captions. Each scan round and each file result is committed with its counters. The JSON snapshot is atomically replaced after each checkpoint and rebuilt from SQLite at startup. Resume uses the queue, so it does not depend on consecutive message IDs. If Telegram accepted an edit just before a crash, an already matching caption is counted as unchanged on resume.
 
-## Recover filename-only MKV captions
+## Recover missing metadata
 
-Large attachments such as fonts or cover art can keep the first media cluster outside the bytes sent to ffprobe. When the regular probe has no usable video details, the bot can give ffprobe just the original Matroska Info and Tracks headers in memory. With session reuse enabled, the reader can skip over a large attachment to reach later headers. Each block uses the existing pacing, time and chunk limits. Missing or truncated headers can still leave a filename-only caption.
+The first block is checked with ffprobe. If it has no usable video details, the bot checks the actual container signature, even on a document with a misleading extension. For MKV/WebM it reads the Info and Tracks elements and can follow the SeekHead index. For MP4/MOV it uses box sizes to find the movie header, even after a large video payload. It skips packet tables and gives the track descriptions to ffprobe. A short last block is accepted only when its byte count matches the file size. All reads use the existing pacing and cooldowns.
 
-For a completed task, check /issues TASK_ID first. When idle, use /bots and /preview MESSAGE_ID MESSAGE_ID to check a sample without editing the channel. To update a single listed post, use /retry TASK_ID MESSAGE_ID. Use /retry TASK_ID for the remaining open issues. This can include other issue types if present. A retry preserves the task number. Check /status TASK_ID and /issues TASK_ID again afterwards.
+1. For a running job, send /stop and wait for a paused status before rebuilding. Keep the existing data volume and task number.
+2. With the bot idle, run /preview MESSAGE_ID MESSAGE_ID for one actual issue. This performs a fresh probe with the retry limit without editing the post. Missing metadata shows a short reason. Previewing a range returns the first three eligible videos in the range.
+3. For a paused retry, use /resume TASK_ID. This finishes the unprocessed selection. Previously checked but unresolved posts remain available in /issues TASK_ID after it finishes.
+4. For a completed task, use /retry TASK_ID MESSAGE_ID for one listed post or /retry TASK_ID to process the remaining issue list. Successful edits are read back before the bot removes the issue. If details are still unavailable, an already matching bold filename stays unchanged. A retry that cannot extract details preserves existing non-filename captions. Unresolved posts stay visible.
 
-To see recovery and fallback counts in the logs without exposing filenames, run
+To see actual container types, the requested block indexes and failure reasons, use
 
-```bash
-docker compose logs --since 1h bot | grep -E 'MKV header recovered|Metadata unavailable:'
-```
+~~~bash
+docker compose logs --since 1h bot | grep -E 'header recovered|Metadata unavailable|filename only'
+~~~
 
 ## Speed and media handling
 
@@ -157,11 +161,11 @@ docker compose logs --since 1h bot | grep -E 'MKV header recovered|Metadata unav
 - If you started the task, your latest /status reply for the running task becomes the message that refreshes. Lookups by other admins and lookups for other tasks stay separate. A deleted or uneditable message is replaced automatically. Network errors get a bounded request timeout and retries with increasing delays. Repeated failures can trigger a replacement after two minutes.
 - During a main bot FloodWait, automatic updates wait until the deadline. A final status blocked by a wait or a temporary error gets up to three additional attempts while the process is running and idle. Starting another task or shutting down cancels pending notifications. Use /status TASK_ID to read the saved state at any time.
 - METADATA_DELAY (seconds, default 1) spaces metadata chunk requests across all bots in this process. The first request starts immediately. Cache hits skip the wait and concurrent probes of the same file share one result. EDIT_DELAY remains independent.
-- The first probe uses 1 MiB. For MKV/WebM and MP4/MOV, the bot can stop once video height, duration and an audio stream are present. Otherwise it reads up to MAX_CHUNKS, with the MKV recovery described below. Track tags can still be missing. PROBE_TIMEOUT excludes pacing and cooldown waits.
+- The first probe uses 1 MiB. For MKV/WebM and MP4/MOV, the bot can stop once video height, duration and an audio stream are present. Otherwise the bot can read more blocks up to the configured cap. Track tags can still be missing. PROBE_TIMEOUT excludes pacing and cooldown waits.
 - Each bot waits out its own Telegram FloodWait. Metadata requests add at least 2 seconds of safety margin, rising with repeated waits within an hour (2, 4, 8, 16, 32, 60 seconds). A long wait gets at least 10% extra rounded down, capped at 60 seconds. A first 10-second wait therefore means at least 12 seconds before retry. The bot retries its own request. Other bots continue independent work subject to their own waits and shared spacing. Duplicate probes wait for their shared result.
 - A metadata wait doubles that bot's minimum chunk spacing. A second metadata wait within an hour, including across bots, also increases the shared gap. Standard caps are 30 seconds per bot and 16 seconds shared, always respecting the configured minimum. Each gap drops by 20% after 50 successful metadata probes, down to METADATA_DELAY. The shared counter covers all bots. Each bot also counts its own probes. Cache hits do not count. A metadata wait resets the shared counter and the affected bot's counter. During recovery, /status shows shared progress such as `recovery 12/50`. Partial counters start over on process restart. SQLite preserves deadlines, recent wait counts and spacing across restarts. Previous per-account deadlines remain in force after upgrading.
 - /status shows per-bot and combined spacing. Logs include bot labels, chunks received per attempt, Telegram wait, safety buffer and spacing. Reducing MAX_CHUNKS reuses existing metadata cached with a larger limit. An explicit retry can still refresh metadata.
-- MAX_CHUNKS (1–8, default 4) limits each metadata probe to that many 1 MiB blocks, including any non-sequential MKV reads. The bot requests fewer bytes than the known file size and skips probing files at or below 1 MiB or with unknown size. PROBE_TIMEOUT defaults to 20 seconds. Successful details are cached by file unique ID and chunk limit. No media files are stored on the VPS.
+- MAX_CHUNKS (1–8, default 4) limits a normal probe. RETRY_MAX_CHUNKS (default 8, between MAX_CHUNKS and 8) sets the total limit for a retry or preview, including any index reads. Set both to the same value to retain a single cap. Each block is at most 1 MiB. The bot requests fewer bytes than the known file size and skips probing files at or below 1 MiB or with unknown size. PROBE_TIMEOUT defaults to 20 seconds. Successful details are cached by file unique ID and chunk limit. No media files are stored on the VPS.
 - The bot skips an identical caption when its full text is already bold. Matching plain text is updated to bold.
 
 **Applying changes replaces existing captions and formatting.** The first original caption and basic entity offsets are backed up before sending an edit. Restoration is manual and some formatting may require extra work. Protect the volume. This bot does not update MongoDB, re-index a filter bot or automatically process new posts.

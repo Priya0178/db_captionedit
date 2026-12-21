@@ -213,6 +213,7 @@ class Editor:
         workers=4,
         delay=0.4,
         chunks=4,
+        retry_chunks=8,
         timeout=20,
         account=None,
         metadata_gate=None,
@@ -222,6 +223,8 @@ class Editor:
         self.workers = workers
         self.delay = delay
         self.chunks = chunks
+        self.retry_chunks = retry_chunks
+        self.misses = {}
         self.timeout = timeout
         self.stop = asyncio.Event()
         self.job = None
@@ -331,12 +334,13 @@ class Editor:
             self.store.scanned(job, len(ids), files, unavailable, other_docs)
             await asyncio.sleep(0)
 
-    async def inspect(self, media):
+    async def inspect(self, media, *, deep=False):
+        limit = self.retry_chunks if deep else self.chunks
         gate = self.metadata_gate
         pool = getattr(self.account, 'pool', None)
         if not gate and not pool:
             return await self.call(
-                inspect_media, self.client, media, self.chunks, self.timeout, operation='metadata'
+                inspect_media, self.client, media, limit, self.timeout, operation='metadata'
             )
 
         count = 0
@@ -350,7 +354,7 @@ class Editor:
                 '%s metadata chunks=%d/%d FloodWait=%ss rpc=%s dc=%s',
                 self.label,
                 count,
-                self.chunks,
+                limit,
                 exc.value,
                 rpc_name(exc),
                 getattr(exc, 'media_dc', 'unknown'),
@@ -368,7 +372,9 @@ class Editor:
                     started = time.monotonic()
                     try:
                         async with asyncio.timeout(budget):
-                            part = await pool.read(media.file_id, index, CHUNK)
+                            part = await pool.read(
+                                media.file_id, index, CHUNK, file_size=media.file_size
+                            )
                     except WAITS as exc:
                         log_wait(exc)
                         raise
@@ -385,7 +391,7 @@ class Editor:
                 return await inspect_media(
                     self.client,
                     media,
-                    self.chunks,
+                    limit,
                     self.timeout,
                     before_chunk=lambda: gate.take(self),
                     on_chunk=received,
@@ -396,44 +402,56 @@ class Editor:
 
         if pool:
             data = await inspect_media(
-                self.client, media, self.chunks, self.timeout, read_chunk=read_chunk, on_chunk=received
+                self.client, media, limit, self.timeout, read_chunk=read_chunk, on_chunk=received
             )
         else:
             data = await self.call(legacy, operation='metadata')
-        LOG.info('%s metadata chunks=%d/%d', self.label, count, self.chunks)
+        LOG.info('%s metadata chunks=%d/%d', self.label, count, limit)
         if gate and data:
             gate.success(self)
         return data
 
-    async def details(self, media, *, refresh=False):
-        key = f'{DETAILS_PREFIX}{self.chunks}:{media.file_unique_id}' if media.file_unique_id else None
+    async def details(self, media, *, refresh=False, mid=None):
+        limit = self.retry_chunks if refresh else self.chunks
+        key = f'{DETAILS_PREFIX}{limit}:{media.file_unique_id}' if media.file_unique_id else None
+        cached = None
         if key:
             cached = self.store.cached(key)
-            if cached is None and not refresh and self.chunks < 8:
-                # A larger previous probe budget is reusable when reducing traffic.
-                keys = [f'{DETAILS_PREFIX}{n}:{media.file_unique_id}' for n in range(self.chunks + 1, 9)]
-                cached = self.store.cached_larger(keys)
+            if cached is None:
+                # A deeper success is also useful to subsequent ordinary jobs.
+                keys = [
+                    f'{DETAILS_PREFIX}{n}:{media.file_unique_id}'
+                    for n in range(self.chunks, 9)
+                    if n != limit
+                ]
+                if keys:
+                    cached = self.store.cached_larger(keys)
             if cached is not None and not refresh:
                 return cached_quality(cached)
-            if key in self.probing:
-                return await asyncio.shield(self.probing[key])
 
         async def probe():
-            data = await self.inspect(media)
+            data = await self.inspect(media, deep=refresh)
             details = caption_details(data)
             if key and details:
                 self.store.cache(key, details)
-            if not details and key and cached:
-                return cached_quality(cached)
-            return details
+            return details, getattr(data, 'reason', 'metadata unavailable')
 
         if not key:
-            return await probe()
-        task = self.probing[key] = asyncio.create_task(probe())
-        try:
-            return await task
-        finally:
-            self.probing.pop(key, None)
+            details, reason = await probe()
+        elif key in self.probing:
+            details, reason = await asyncio.shield(self.probing[key])
+        else:
+            task = self.probing[key] = asyncio.create_task(probe())
+            try:
+                details, reason = await task
+            finally:
+                self.probing.pop(key, None)
+        if not details and cached:
+            return cached_quality(cached)
+        if not details and mid is not None:
+            self.misses[mid] = reason
+            LOG.info('%s message=%s filename only: %s', self.label, mid, reason)
+        return details
 
     def edit_media(self, message):
         if not message:
@@ -448,7 +466,7 @@ class Editor:
         if not media:
             return None
         if not video_of(message):
-            data = await self.inspect(media)
+            data = await self.inspect(media, deep=True)
             containers = ((data.get('format') or {}).get('format_name') or '').split(',')
             details = caption_details(data)
             if details and VIDEO_CONTAINERS.intersection(containers):
@@ -460,12 +478,20 @@ class Editor:
             # A named post explicitly targets its current video. Bulk retry respects known media IDs.
             if self.job.retry_mid is None and uid and media.file_unique_id != uid:
                 return None
-            return format_caption(media.file_name, await self.details(media, refresh=True))
+            details = await self.details(media, refresh=True, mid=message.id)
+            if (
+                not details
+                and message.caption
+                and message.caption != format_caption(media.file_name, '')
+            ):
+                # A failed retry must not downgrade an existing caption.
+                raise MediaReadError('Caption preserved · ' + self.misses[message.id])
+            return format_caption(media.file_name, details)
         if media.file_unique_id != uid:
             return None  # Replaced after the scan.
         if target and target.startswith(CAPTION_PREFIX):
             return target.removeprefix(CAPTION_PREFIX)
-        return format_caption(media.file_name, await self.details(media))
+        return format_caption(media.file_name, await self.details(media, mid=message.id))
 
     async def send(self, edit):
         message, caption = edit.message, edit.caption
@@ -588,9 +614,12 @@ class Editor:
                 self.stats['checked'] += 1
                 self.stats['edited'] += int(edit.outcome == 'edited')
                 self.stats['last_id'] = edit.mid
+            if filename_only and edit.mid in self.misses:
+                edit.reason = 'Filename only · ' + self.misses[edit.mid]
             self.store.finish(self.job, edit.mid, edit.outcome, edit.reason, filename_only)
 
     async def edit_batch(self, rows):
+        self.misses.clear()
         messages = await self.messages([row[0] for row in rows])
         pending = deque()
         iterator = iter(rows)
@@ -788,8 +817,10 @@ class Editor:
             for mid in ids:
                 if media := video_of(messages.get(mid)):
                     self.check_stop()
-                    caption = format_caption(media.file_name, await self.details(media))
-                    prefix = f'Message {mid}\n\n'
+                    details = await self.details(media, refresh=True, mid=mid)
+                    caption = format_caption(media.file_name, details)
+                    note = '' if details else f' · {self.misses[mid]}'
+                    prefix = f'Message {mid}{note}\n\n'
                     await self.call(
                         request.reply_text,
                         prefix + caption,

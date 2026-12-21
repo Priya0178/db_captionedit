@@ -6,6 +6,7 @@ import logging
 import re
 
 from matroska import header_probe
+from media_headers import MP4_START, Blocks, MissingBlock, movie_header
 from media_pool import WAITS
 
 LOG = logging.getLogger(__name__)
@@ -126,6 +127,14 @@ def make_caption(name, data):
     return format_caption(name, caption_details(data))
 
 
+class ProbeMiss(dict):
+    """Empty probe output with a short, safe diagnostic for the admin."""
+
+    def __init__(self, reason):
+        super().__init__()
+        self.reason = reason
+
+
 async def probe_prefix(parts):
     proc = await asyncio.create_subprocess_exec(
         'ffprobe',
@@ -138,15 +147,28 @@ async def probe_prefix(parts):
         'pipe:0',
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
     try:
-        output, _ = await proc.communicate(b''.join(parts))
+        output, errors = await proc.communicate(b''.join(parts))
+        # Never pass raw ffprobe messages, filenames or file contents to the log.
         try:
-            return json.loads(output)
+            data = json.loads(output)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            # A truncated prefix can leave ffprobe with no JSON at all.
-            return {}
+            data = {}
+        if isinstance(data, dict) and data.get('streams'):
+            return data
+        if proc.returncode:
+            for marker, reason in (
+                (b'moov atom not found', 'MP4 index missing from prefix'),
+                (b'EBML header parsing failed', 'invalid MKV header'),
+                (b'File ended prematurely', 'truncated input'),
+                (b'Invalid data found', 'unrecognized input'),
+            ):
+                if marker in errors:
+                    return ProbeMiss(reason)
+            return ProbeMiss('ffprobe could not parse data')
+        return ProbeMiss('no streams identified')
     finally:
         if proc.returncode is None:
             proc.kill()
@@ -169,29 +191,78 @@ def ready(data):
     )
 
 
+def container_type(block):
+    if block.startswith(b'\x1a\x45\xdf\xa3'):
+        return 'MKV'
+    if block[4:8] in MP4_START:
+        return 'MP4/MOV'
+    if block.startswith(b'RIFF'):
+        return 'RIFF'
+    if block.startswith((b'PK\x03\x04', b'Rar!', b'7z\xbc\xaf\x27\x1c')):
+        return 'archive'
+    if block.startswith(b'OggS'):
+        return 'Ogg'
+    if len(block) > 376 and block[0] == block[188] == block[376] == 0x47:
+        return 'MPEG-TS'
+    return 'unknown'
+
+
+async def indexed_probe(kind, blocks, size):
+    """Return real stream data, or the next 1 MiB block needed for the index."""
+    if kind == 'MKV':
+        header, needed = header_probe(blocks, CHUNK, size)
+        if not header:
+            return ProbeMiss('MKV headers incomplete or absent'), needed
+        return await probe_prefix([header]), None
+    try:
+        movie = movie_header(Blocks(blocks, CHUNK, size))
+    except MissingBlock as exc:
+        return ProbeMiss('MP4 index incomplete'), exc.args[0]
+    except ValueError:
+        return ProbeMiss('invalid MP4 box layout'), None
+    if not movie:
+        return ProbeMiss('no MP4 movie header'), None
+    data = await probe_prefix([movie.probe])
+    if movie.height:
+        for track in data.get('streams', []):
+            if track.get('codec_type') == 'video' and not (track.get('disposition') or {}).get(
+                'attached_pic'
+            ):
+                if not track.get('height'):
+                    track['height'] = movie.height
+                break
+    return data, None
+
+
 async def inspect_media(
     client, media, max_chunks=4, timeout=20, before_chunk=None, on_chunk=None, read_chunk=None
 ):
-    """Probe a bounded prefix or MKV headers. Queue time is outside the I/O budget."""
+    """Read at most max_chunks unique blocks, always fewer bytes than the file.
+
+    Use the original first-block fast path before consulting container indexes.
+    A sparse block must never be appended to an unrelated prefix for ffprobe.
+    """
     size = getattr(media, 'file_size', 0) or 0
     chunks = min(max_chunks, (size - 1) // CHUNK)
     if chunks < 1:
-        LOG.info('Metadata unavailable: %s', 'size unknown' if size <= 0 else 'at or below 1 MiB')
-        return {}
+        return ProbeMiss('size unknown' if size <= 0 else 'at or below 1 MiB')
     blocks = {}
     next_index = 0
-    check_header = True
+    try_index = True
     best = {}
-    reason = 'no usable video details within chunk budget'
+    kind = 'unknown'
+    reason = 'no usable video details'
     loop = asyncio.get_running_loop()
-    stream = None if read_chunk else client.stream_media(media.file_id, offset=0, limit=chunks)
+    stream = None
+    stream_index = 0
     try:
         for n in range(1, chunks + 1):
             index = next_index
-            next_index += 1
+            if index in blocks or index * CHUNK >= size:
+                break
             if read_chunk:
-                # Network errors and stop signals must never fall through to a
-                # filename-only result. The caller handles waits outside the budget.
+                # The editor handles transport errors, cooldowns and file reference
+                # refresh. They must never turn into a filename-only success.
                 part, elapsed = await read_chunk(index, timeout)
                 timeout -= elapsed
             elif before_chunk:
@@ -202,49 +273,58 @@ async def inspect_media(
             start = loop.time()
             try:
                 async with asyncio.timeout(timeout):
-                    if stream is not None:
+                    if not read_chunk:
+                        if stream is None or index != stream_index:
+                            if stream is not None:
+                                await stream.aclose()
+                            stream = client.stream_media(
+                                media.file_id, offset=index, limit=chunks - n + 1
+                            )
                         part = await anext(stream, None)
+                        stream_index = index + 1
                     if not part:
                         reason = 'empty media chunk'
                         break
                     blocks[index] = part
                     if on_chunk:
                         on_chunk()
-                    contiguous = index == n - 1
-                    if contiguous and (n == chunks or not (n & (n - 1))):
-                        data = await probe_prefix(list(blocks.values()))
+                    if n == 1:
+                        kind = container_type(part)
+                        try_index = kind in ('MKV', 'MP4/MOV')
+                    contiguous = max(blocks) == n - 1
+                    next_index = n
+                    if contiguous and (n == chunks or not n & (n - 1)):
+                        data = await probe_prefix([blocks[i] for i in range(n)])
                         if ready(data):
                             return data
-                        if not best or caption_details(data):
+                        if caption_details(data):
                             best = data
-                    if check_header and not caption_details(best):
-                        # A large embedded font or cover can hide the first Cluster
-                        # even when complete headers are already in the first block.
-                        header, needed = header_probe(blocks, CHUNK, size)
-                        check_header = needed is not None
-                        if check_header:
-                            reason = 'incomplete MKV headers within chunk budget'
-                        if header:
-                            data = await probe_prefix([header])
-                            reason = 'MKV headers had no usable video details'
-                            if caption_details(data):
-                                LOG.info('MKV header recovered chunks=%d/%d', n, max_chunks)
-                                return data
-                        # Only the pooled reader supports arbitrary blocks. Skip
-                        # attachment bodies without increasing the chunk budget.
-                        if (
-                            read_chunk
-                            and needed is not None
-                            and needed > index
-                            and (needed + 1) * CHUNK <= size
-                        ):
+                        elif isinstance(data, ProbeMiss):
+                            reason = data.reason
+                    if try_index and not best:
+                        data, needed = await indexed_probe(kind, blocks, size)
+                        try_index = needed is not None
+                        if caption_details(data):
+                            LOG.info(
+                                '%s header recovered chunks=%d/%d blocks=%s',
+                                kind,
+                                n,
+                                max_chunks,
+                                list(blocks),
+                            )
+                            return data
+                        reason = getattr(data, 'reason', 'headers lack usable video details')
+                        if needed is not None:
                             next_index = needed
                         elif not contiguous:
                             break
+                    elif not contiguous:
+                        break
             except WAITS:
                 raise
-            except Exception as exc:
-                LOG.debug('Media probe failed', exc_info=True)
+            except (OSError, RuntimeError, ValueError) as exc:
+                # A decoder or legacy stream failure is recoverable. Propagate
+                # unrelated bugs and Telegram RPC errors to the job handler.
                 reason = type(exc).__name__
                 break
             timeout -= loop.time() - start
@@ -254,6 +334,14 @@ async def inspect_media(
     finally:
         if stream is not None:
             await stream.aclose()
-    if not caption_details(best):
-        LOG.info('Metadata unavailable: %s, chunks=%d/%d', reason, len(blocks), max_chunks)
-    return best
+    if best:
+        return best
+    LOG.info(
+        'Metadata unavailable: format=%s reason=%s chunks=%d/%d blocks=%s',
+        kind,
+        reason,
+        len(blocks),
+        max_chunks,
+        list(blocks),
+    )
+    return ProbeMiss(f'{kind} · {reason} · {len(blocks)}/{max_chunks} chunks')
