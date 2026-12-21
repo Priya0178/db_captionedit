@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, patch
 from pyrogram.errors import BadRequest
 
 from editor import Editor
+from plugins.test_editor import CHANNEL, DATA, video
 from progress import Store, display
-from test_editor import CHANNEL, DATA, video
 
 
 class IssueTests(unittest.IsolatedAsyncioTestCase):
@@ -212,7 +212,7 @@ class IssueTests(unittest.IsolatedAsyncioTestCase):
         import os
         from importlib.util import module_from_spec, spec_from_file_location
 
-        spec = spec_from_file_location('bot_under_test', Path(__file__).with_name('bot.py'))
+        spec = spec_from_file_location('bot_under_test', Path(__file__).resolve().parents[1] / 'bot.py')
         bot = module_from_spec(spec)
         env = {
             'API_ID': '1',

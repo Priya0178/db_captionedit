@@ -343,7 +343,7 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
             'DATA_DIR': str(self.path / 'controller'),
             'EDIT_DELAY': '0',
         }
-        spec = spec_from_file_location('controller', Path(__file__).with_name('bot.py'))
+        spec = spec_from_file_location('controller', Path(__file__).resolve().parents[1] / 'bot.py')
         bot = module_from_spec(spec)
         with patch.dict(os.environ, env), patch.object(Client, 'add_handler', autospec=True) as bind:
             spec.loader.exec_module(bot)

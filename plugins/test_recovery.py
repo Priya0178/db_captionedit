@@ -13,8 +13,8 @@ from pyrogram.errors import FloodWait
 
 from editor import CAPTION_PREFIX, Editor, MetadataGate, Paused, bold_caption, matches
 from fleet import RECHECK, TeamEditor
+from plugins.test_fleet import CHANNEL, Channel, connect
 from progress import Store
-from test_fleet import CHANNEL, Channel, connect
 
 OLD_FAILURE = 'Caption or bold formatting not confirmed'
 NAME = 'Movie.🎦.mkv'

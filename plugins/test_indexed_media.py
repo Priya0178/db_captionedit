@@ -16,9 +16,9 @@ from editor import Editor
 from matroska import header_probe
 from media_headers import Blocks, MissingBlock, movie_header
 from metadata import CHUNK, ProbeMiss, caption_details, inspect_media, probe_prefix
+from plugins.test_editor import CHANNEL, video
+from plugins.test_matroska import EBML, INFO, SEGMENT, TRACKS
 from progress import Store
-from test_editor import CHANNEL, video
-from test_matroska import EBML, INFO, SEGMENT, TRACKS
 
 
 def box(tag, data):

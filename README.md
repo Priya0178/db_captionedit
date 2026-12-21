@@ -172,7 +172,15 @@ docker compose logs --since 1h bot | grep -E 'header recovered|Metadata unavaila
 
 ## Local tests
 
-With Python 3.11 or 3.12, install requirements.txt and run `python -m unittest -v`. Tests use a temporary database and mocked Telegram requests. Run `python stress_fleet.py` for a separate 100,000-post simulation that stops at 45,231 edits, reopens the database and checks for duplicate or missing edits. Its local runtime does not estimate Telegram speed. Production also requires ffprobe, included in the Docker image.
+The `plugins/` folder contains offline tests. They use temporary databases and mocked Telegram requests. The Docker image excludes this folder.
+
+With Python 3.11 or 3.12, install the dependencies from `requirements.txt` and run these commands from the repository root.
+
+- `python -m unittest -v` runs the full suite.
+- `python -m unittest -v plugins.test_issues` runs just the issue tests.
+- `python stress_fleet.py` simulates 100,000 posts, stops at 45,231 edits, reopens the database and checks for duplicate or missing edits.
+
+The simulation's runtime does not estimate Telegram speed. Production also requires ffprobe, included in the Docker image.
 
 ### Recover an interrupted bulk task
 

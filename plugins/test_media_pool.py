@@ -22,8 +22,8 @@ from editor import Editor, MetadataGate
 from fleet import Fleet, TeamEditor
 from media_pool import MediaReadError, rpc_name
 from metadata import CHUNK
+from plugins.test_fleet import CHANNEL, TOKENS, Channel, Session
 from progress import Store
-from test_fleet import CHANNEL, TOKENS, Channel, Session
 
 SAMPLE = b'a' * CHUNK
 TRACKS = {

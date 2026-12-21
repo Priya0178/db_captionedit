@@ -15,8 +15,8 @@ from pyrogram.errors import FloodWait
 from editor import Editor
 from matroska import header_probe
 from metadata import CHUNK, caption_details, inspect_media, probe_prefix
+from plugins.test_editor import CHANNEL, video
 from progress import Store
-from test_editor import CHANNEL, video
 
 EBML = bytes.fromhex('1a45dfa38b428288') + b'matroska'
 SEGMENT = bytes.fromhex('18538067ff')

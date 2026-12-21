@@ -19,8 +19,8 @@ from pyrogram.errors import (
 
 from editor import Editor
 from live_status import LiveStatus
+from plugins.test_fleet import CHANNEL
 from progress import Store
-from test_fleet import CHANNEL
 
 
 def target():
@@ -165,7 +165,9 @@ class LiveStatusTests(unittest.IsolatedAsyncioTestCase):
             'DATA_DIR': str(self.path / 'bot'),
             'WORKER_BOT_TOKENS': '',
         }
-        spec = spec_from_file_location('progress_test_bot', Path(__file__).with_name('bot.py'))
+        spec = spec_from_file_location(
+            'progress_test_bot', Path(__file__).resolve().parents[1] / 'bot.py'
+        )
         bot = module_from_spec(spec)
         with patch.dict(os.environ, env):
             spec.loader.exec_module(bot)

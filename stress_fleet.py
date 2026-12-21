@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fleet import TeamEditor
+from plugins.test_fleet import CHANNEL, Channel, connect
 from progress import Store
-from test_fleet import CHANNEL, Channel, connect
 
 COUNT = 100_000
 STOP_AT = 45_231
