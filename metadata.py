@@ -1,11 +1,14 @@
-"""Extract metadata from a bounded prefix without saving the media to disk."""
+"""Extract metadata from bounded media chunks without saving them to disk."""
 
 import asyncio
 import json
 import logging
 import re
 
+from matroska import header_probe
 from media_pool import WAITS
+
+LOG = logging.getLogger(__name__)
 
 CHUNK = 1024 * 1024
 LANGUAGES = {
@@ -139,7 +142,11 @@ async def probe_prefix(parts):
     )
     try:
         output, _ = await proc.communicate(b''.join(parts))
-        return json.loads(output)
+        try:
+            return json.loads(output)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # A truncated prefix can leave ffprobe with no JSON at all.
+            return {}
     finally:
         if proc.returncode is None:
             proc.kill()
@@ -165,25 +172,32 @@ def ready(data):
 async def inspect_media(
     client, media, max_chunks=4, timeout=20, before_chunk=None, on_chunk=None, read_chunk=None
 ):
-    """Probe 1, 2, 4 ... MiB using one stream. Queue time is outside the I/O budget."""
+    """Probe a bounded prefix or MKV headers. Queue time is outside the I/O budget."""
     size = getattr(media, 'file_size', 0) or 0
     chunks = min(max_chunks, (size - 1) // CHUNK)
     if chunks < 1:
+        LOG.info('Metadata unavailable: %s', 'size unknown' if size <= 0 else 'at or below 1 MiB')
         return {}
-    parts = []
+    blocks = {}
+    next_index = 0
+    check_header = True
     best = {}
+    reason = 'no usable video details within chunk budget'
     loop = asyncio.get_running_loop()
     stream = None if read_chunk else client.stream_media(media.file_id, offset=0, limit=chunks)
     try:
         for n in range(1, chunks + 1):
+            index = next_index
+            next_index += 1
             if read_chunk:
                 # Network errors and stop signals must never fall through to a
                 # filename-only result. The caller handles waits outside the budget.
-                part, elapsed = await read_chunk(n - 1, timeout)
+                part, elapsed = await read_chunk(index, timeout)
                 timeout -= elapsed
             elif before_chunk:
                 await before_chunk()
             if timeout <= 0:
+                reason = 'probe time budget exhausted'
                 break
             start = loop.time()
             try:
@@ -191,30 +205,55 @@ async def inspect_media(
                     if stream is not None:
                         part = await anext(stream, None)
                     if not part:
+                        reason = 'empty media chunk'
                         break
-                    parts.append(part)
+                    blocks[index] = part
                     if on_chunk:
                         on_chunk()
-                    if n == chunks or not (n & (n - 1)):
-                        data = await probe_prefix(parts)
+                    contiguous = index == n - 1
+                    if contiguous and (n == chunks or not (n & (n - 1))):
+                        data = await probe_prefix(list(blocks.values()))
                         if ready(data):
                             return data
                         if not best or caption_details(data):
                             best = data
+                    if check_header and not caption_details(best):
+                        # A large embedded font or cover can hide the first Cluster
+                        # even when complete headers are already in the first block.
+                        header, needed = header_probe(blocks, CHUNK, size)
+                        check_header = needed is not None
+                        if check_header:
+                            reason = 'incomplete MKV headers within chunk budget'
+                        if header:
+                            data = await probe_prefix([header])
+                            reason = 'MKV headers had no usable video details'
+                            if caption_details(data):
+                                LOG.info('MKV header recovered chunks=%d/%d', n, max_chunks)
+                                return data
+                        # Only the pooled reader supports arbitrary blocks. Skip
+                        # attachment bodies without increasing the chunk budget.
+                        if (
+                            read_chunk
+                            and needed is not None
+                            and needed > index
+                            and (needed + 1) * CHUNK <= size
+                        ):
+                            next_index = needed
+                        elif not contiguous:
+                            break
             except WAITS:
                 raise
-            except (ValueError, UnicodeError):
-                # ffprobe may have no JSON until the next chunk.
-                pass
             except Exception as exc:
-                logging.getLogger(__name__).debug(
-                    'Metadata unavailable: %s', type(exc).__name__, exc_info=True
-                )
+                LOG.debug('Media probe failed', exc_info=True)
+                reason = type(exc).__name__
                 break
             timeout -= loop.time() - start
             if timeout <= 0:
+                reason = 'probe time budget exhausted'
                 break
     finally:
         if stream is not None:
             await stream.aclose()
+    if not caption_details(best):
+        LOG.info('Metadata unavailable: %s, chunks=%d/%d', reason, len(blocks), max_chunks)
     return best

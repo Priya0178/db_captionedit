@@ -4,6 +4,7 @@
 !editor.py
 !progress.py
 !metadata.py
+!matroska.py
 !fleet.py
 !media_pool.py
 !live_status.py
